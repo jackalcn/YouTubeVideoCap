@@ -1,6 +1,6 @@
-# YouTube影片下載平台
+# 影片下載平台
 
-貼上 YouTube 影片、Shorts、播放清單或頻道連結，選擇畫質後下載影片、音訊與字幕。在自己的電腦上執行時，也能下載 Vimeo、Bilibili、Facebook、Instagram、X、TikTok 等其他網站的影片，以及直接的影片網址（見「[其他網站的影片](#其他網站的影片)」）。以 [Streamlit](https://streamlit.io) 和 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 建置。
+貼上 YouTube 影片、Shorts、播放清單或頻道連結，選擇畫質後下載影片、音訊與字幕。在自己的電腦上執行時，也能下載 Facebook、Instagram、Vimeo、Bilibili、X、TikTok 等其他網站的影片，以及直接的影片網址（見「[其他網站的影片](#其他網站的影片)」）。以 [Streamlit](https://streamlit.io) 和 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 建置。
 
 請僅下載你擁有權利或已獲授權的內容（例如自己上傳的影片、Creative Commons 授權內容），並遵守 YouTube 與各網站的服務條款，以及當地著作權法。
 
@@ -101,7 +101,7 @@ yt-dlp 需要 [Deno](https://deno.com) 才能取得完整的畫質選項，上�
 - **使用瀏覽器的登入狀態**：先在瀏覽器登入 YouTube，再於 App 選擇該瀏覽器。只在本機以 `localhost` 開啟時提供。Windows 上的 Chrome、Edge 常因加密或檔案鎖定而讀不到，建議使用 Firefox。
 - **上傳 cookies.txt**：照 App 內「如何匯出 cookies.txt」的步驟匯出後上傳。
 
-選好後可以按「確認登入狀態」先檢查。要下載整個頻道的會員影片，可以貼會員專屬清單：把頻道 ID 開頭的 `UC` 換成 `UUMO`，例如 `https://www.youtube.com/playlist?list=UUMOxxxxxxxx`。
+選好後可以按「確認登入狀態」先檢查（在自己的電腦上執行時，也會一併告訴你 cookies 裡有沒有 Facebook、Instagram 的登入資料，見「[Facebook 和 Instagram](#facebook-和-instagram)」）。要下載整個頻道的會員影片，可以貼會員專屬清單：把頻道 ID 開頭的 `UC` 換成 `UUMO`，例如 `https://www.youtube.com/playlist?list=UUMOxxxxxxxx`。
 
 請僅下載你已有權限且獲授權保存的內容。yt-dlp 官方提醒，帳號搭配 yt-dlp 使用有被暫時或永久封鎖的風險，請控制下載量。登入時任務會逐一執行，每部影片之間間隔 5–10 秒。
 
@@ -109,7 +109,7 @@ yt-dlp 需要 [Deno](https://deno.com) 才能取得完整的畫質選項，上�
 
 在自己的電腦上執行時（以 `localhost` 開啟），「下載」頁也接受 YouTube 以外的連結：
 
-- **yt-dlp 支援的網站**：Vimeo、Bilibili、Facebook、Instagram、X（Twitter）、TikTok、Twitch、Dailymotion、Internet Archive 等，完整清單見 [yt-dlp 支援的網站](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)。
+- **yt-dlp 支援的網站**：Facebook、Instagram（見下方「[Facebook 和 Instagram](#facebook-和-instagram)」）、Vimeo、Bilibili、X（Twitter）、TikTok、Twitch、Dailymotion、Internet Archive 等，完整清單見 [yt-dlp 支援的網站](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)。
 - **直接的影片網址**：`.mp4`、`.webm`、`.m3u8` 等影音檔或串流清單。
 - **一般網頁**：yt-dlp 會在網頁裡找播放器（例如 `<video>`），找得到就能下載。
 
@@ -120,7 +120,7 @@ yt-dlp 需要 [Deno](https://deno.com) 才能取得完整的畫質選項，上�
 - **照常適用的設定**：畫質上限、音訊轉檔、字幕（網站有提供時）、片段與章節、檔名規則、下載資料夾、附加檔、限速、代理伺服器、略過已下載過的影片。
 - **播放清單**：只要 yt-dlp 列得出來，就能照樣勾選。其他網站的清單是依「第幾部」下載勾選的影片，清單在下載前有變動時，可能會下載到別部。
 - **只對 YouTube 有效的功能**：SponsorBlock、YouTube 用戶端與 HTTP 403 自動重試、搜尋、訂閱、錄製直播與等待開播、直播聊天室紀錄、另存留言、會員專屬清單。對其他網站的連結開著這些設定不會出錯，App 會略過，並用一句話說明這個網站不支援。
-- **需要登入的網站**：沿用左側的「會員登入」。上傳的 `cookies.txt` 要包含那個網站的登入資料；選瀏覽器時，App 會讀取該瀏覽器的登入狀態，下載時把各網站自己的登入資料送給那個網站。「確認登入狀態」只檢查 YouTube。
+- **需要登入的網站**：沿用左側的「會員登入」。上傳的 `cookies.txt` 要包含那個網站的登入資料；選瀏覽器時，App 會讀取該瀏覽器的登入狀態，下載時把各網站自己的登入資料送給那個網站。「確認登入狀態」只會向 YouTube 確認登入是否有效；Facebook 和 Instagram 是看 cookies 裡有沒有登入資料，其他網站無法在這裡確認。
 - **影片 ID**：直接的影片網址和一般網頁沒有影片 ID，App 用「檔名加上網址的短雜湊」當 ID（例如 `clip-3f9a1c2e`）。所以兩個網站各自的 `clip.mp4` 是兩部影片：檔案不會互相覆蓋，「略過已下載過的影片」也分得開；同一個網址再下載一次，才會被認成同一部。
 - **沒有副檔名的直接網址**：網址和伺服器都沒說明檔案類型時，App 會先讀檔案開頭的一小段來判斷（MP4、WebM、MKV、MP3 等），存成對應的副檔名。
 - **有 DRM 保護的服務**（Netflix、Disney+ 等）無法下載，App 會直接說明，不會嘗試繞過。
@@ -141,6 +141,22 @@ yt-dlp 需要 [Deno](https://deno.com) 才能取得完整的畫質選項，上�
   只有本機擁有者的連結才會這樣做，訪客和公開主機不會跟進任何 iframe。App 只讀網頁的文字，不執行網頁的腳本，也不開瀏覽器去載入網頁。「進階 yt-dlp 參數」的 `--referer` 優先於 App 自己帶的來源網頁；因此被網站拒絕時，訊息會提醒可以把那一行拿掉。
 
 公開主機與區網訪客維持只能下載 YouTube：其他網站的連結等於讓執行 App 的那台主機去連任意網址，包含它所在內部網路的位址，所以只開放給本機擁有者，進階 yt-dlp 參數也改不了這個限制。
+
+### Facebook 和 Instagram
+
+這兩個網站的影片由 yt-dlp 下載，App 另外處理連結、訊息和登入的說明。和其他網站一樣，只有本機擁有者能用。
+
+- **認得的連結**：單一影片、Reels 和貼文的連結（`facebook.com/watch?v=…`、`/reel/…`、`/…/videos/…`、`/…/posts/…`，`instagram.com/p/…`、`/reel/…`、`/tv/…`），以及手機「分享」複製出來的分享連結（`facebook.com/share/v/…`、`share/r/…`、`fb.watch/…`、`instagram.com/share/…`、`instagr.am/…`）。分享連結本身沒有影片的 ID，yt-dlp 會跟著網站回的轉址走到影片頁，再照影片頁下載；標題、ID 和網站名稱都和直接貼影片連結一樣。這類連結在清單裡顯示成「Facebook」「Instagram」，和別的連結一起貼也不會被當成一般網頁擱置。
+- **追蹤參數**：分享時網站加在網址後面的參數會去掉，同一部影片才不會因為分享的人不同而被當成另一個連結。Facebook 的是 `mibextid`、`rdid`、`share_url`、`sfnsn`、`extid`、`ref`、`refsrc`、`_rdr`、`paipv`、`eav`、`notif_id`、`notif_t`、`acontext`，以及 `__cft__[0]`、`__xts__[0]`、`__tn__` 這類開頭的（寫成 `__cft__%5B0%5D` 也一樣）；Instagram 的是 `img_index`（`igsh`、`igshid` 和 `utm_` 開頭的對所有網站都會去掉）。真正指到影片的參數（`v`、`story_fbid`、`id`、`fbid` 等）不動，別的網站同名的參數也不動。
+- **登入**：不少內容要登入才抓得到（不公開的帳號、社團、年齡限制的內容；Instagram 也常要求登入）。沿用左側的「會員登入」：選已登入那個網站的瀏覽器，或上傳包含那個網站的 `cookies.txt`。因為要登入而失敗時，訊息會說是哪一種情況：
+  - 沒有選登入方式：請你登入。
+  - 選了，但裡面沒有這個網站的登入：請先在那個瀏覽器登入這個網站，或重新匯出。
+  - 已經帶著登入資料仍被拒絕：登入可能已失效，或這個帳號沒有權限（不公開的帳號要先追蹤）。
+  - yt-dlp 發現 Instagram 的登入已經失效：它會改用未登入的方式讀取，App 會在結果或錯誤訊息裡告訴你。
+- **確認登入狀態**：按鈕會向 YouTube 確認登入是否有效；Facebook 和 Instagram 只看 cookies 裡有沒有登入資料（Facebook 是 `c_user` 和 `xs`，Instagram 是 `sessionid`）和到期日，不會連到這兩個網站，所以「有登入資料」不保證還有效，解析連結或下載時才知道。cookies 的內容不會顯示在畫面、工作紀錄或錯誤訊息裡。
+- **Instagram 和模擬瀏覽器**：沒有登入時，yt-dlp 對 Instagram 貼文的主要查詢只在可以模擬瀏覽器時才會送出，否則只剩貼文網頁本身透露的資料可用。建議在「系統」頁安裝[模擬瀏覽器](#模擬瀏覽器選用)；沒有安裝而 Instagram 要求登入時，訊息會提醒。
+- **說得出原因的失敗**：只有照片的貼文（App 只下載影片）、Facebook 表示影片無法觀看、Instagram 限制了沒有登入的存取次數、分享連結被轉到登入頁、貼的是照片或粉絲專頁這類不是影片的頁面。這兩個網站的頁面 yt-dlp 讀不出影片時，App 不會再進去找播放器腳本和內嵌網頁（那是給一般網頁用的）。
+- **常改版**：這兩個網站常改版，yt-dlp 的支援會跟著失效。失敗時先到「系統」頁按「檢查新版本」更新 yt-dlp。
 
 ### 模擬瀏覽器（選用）
 
@@ -314,6 +330,7 @@ App 透過 `localhost` 連線來判斷「本機」。如果在同一台電腦上
 
 - 有 DRM 保護的內容（Netflix、Disney+ 等串流服務）無法下載，App 不會嘗試繞過。
 - 部分網站要登入才能下載，請用「會員登入」。實測 Vimeo 目前連公開影片也要登入；Facebook、Instagram、X、Bilibili 的部分影片或高畫質也常要登入。
+- Facebook 和 Instagram：只下載影片，照片和多圖貼文裡的照片不會下載。Instagram 的帳號首頁（yt-dlp 把這項功能標示為失效）、Facebook 粉絲專頁的影片列表和 Facebook 的限時動態不支援，請貼單一影片、Reels 或貼文的連結。分享連結要靠網站回轉址才走得到影片頁：網站改成要登入、或改用腳本轉址時就走不到，這時請在瀏覽器打開分享連結，再複製網址列的網址。「確認登入狀態」對這兩個網站只看 cookies 在不在，不確認是否仍然有效。這兩個網站的功能都沒有對真實網站自動測試過（測試全部離線），實際能不能下載取決於當時的 yt-dlp 和網站。
 - 部分網站只讓瀏覽器連線。在「系統」頁安裝[模擬瀏覽器](#模擬瀏覽器選用)後，這類網站回 HTTP 403 時，App 會改用瀏覽器的連線方式再試一次。仍然過不了的有兩種：要求真人驗證的網站，App 不會代為通過驗證，要[自己在瀏覽器視窗裡通過](#自己通過真人驗證)；yt-dlp 交給 ffmpeg 自己抓取的串流（例如直播，和少數 yt-dlp 不能自己下載的 HLS），ffmpeg 的連線不會模擬。
 - 模擬瀏覽器只在一個真實的 Cloudflare 網站上實測過：它有時直接放行，有時要求真人驗證，自己通過驗證之後，解析連結成功（整部影片的下載沒有試）。其他網站能不能通過，要試了才知道；其餘都是用本機的測試網站（模擬 Cloudflare 的 HTTP 403 和驗證頁）驗證的。
 - 驗證視窗只實測過 Cloudflare 的驗證。別家的驗證留下的 cookies 不同，視窗不會自動偵測，要自己按「我已通過驗證」，沒有實測過。
