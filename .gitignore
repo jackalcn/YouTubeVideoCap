@@ -16,6 +16,7 @@ downloads/
 
 # Streamlit / local settings
 .streamlit/secrets.toml
+CLAUDE.local.md
 
 # OS / Editor
 .DS_Store
