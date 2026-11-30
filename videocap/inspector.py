@@ -15,6 +15,7 @@ from videocap.config import (
     COMMENT_EXPORT_MAX,
     EXPIRED_LOGIN_MESSAGE,
     LIVE_CHAT_TRACK,
+    NO_KNOWN_LOGIN_MESSAGE,
     NO_LOGIN_COOKIES_MESSAGE,
 )
 from videocap.downloader import (
@@ -25,10 +26,12 @@ from videocap.downloader import (
     UrlKeyedIdPP,
     YtDlpLogCollector,
     estimate_size,
+    login_in_use,
     refusal_in,
     tell_of_human_check,
+    tell_of_login,
 )
-from videocap.errors import STREAM_REFUSED, add_referer_advice, failure_kind, humanize_ytdlp_error
+from videocap.errors import LOGIN_NO_LONGER_VALID, LOGIN_STALE, NO_LOGIN, STREAM_REFUSED, add_referer_advice, failure_kind, humanize_ytdlp_error, with_site
 from videocap.options import (
     DownloadOptions,
     LoginSource,
@@ -44,7 +47,7 @@ from videocap.options import (
 from videocap.page_streams import StreamSearch, holds_no_video
 from videocap.sidecars import comment_rows, write_csv
 from videocap.tooling import format_bytes, format_duration, get_ffmpeg_status
-from videocap.sites import is_youtube_url, site_label
+from videocap.sites import LOGIN_COOKIES, SiteLogin, is_youtube_url, site_label, site_login
 from videocap.urls import classify_youtube_url
 
 
@@ -479,6 +482,15 @@ def inspect_once(url: str, options: DownloadOptions, refusals: impersonation.Ref
     # A clip's name and size are those of the first clip, which is what the download starts with.
     clip = {"section_start": options.time_ranges[0][0], "section_end": options.time_ranges[0][1]} if options.time_ranges else {}
     has_media = options.media_type != "none"
+    login_site, login_state = "", NO_LOGIN
+
+    def failed(reason: str) -> tuple[LinkReport, str]:
+        advice = impersonation.advice(options.other_sites)
+        error = humanize_ytdlp_error(reason, url, advice, refusals.addresses)
+        # As the download tells it: see downloader.download_once.
+        error = tell_of_login([error], login_site, login_state, options.other_sites)[0]
+        return {"url": url, "error": error}, refusal_in([reason], log.warnings)
+
     try:
         with impersonation.youtube_dl(yt_dlp.YoutubeDL, opts, url, options.other_sites, refusals) as ydl:
             if options.other_sites:
@@ -487,7 +499,11 @@ def inspect_once(url: str, options: DownloadOptions, refusals: impersonation.Ref
                 # The same ID the download will give a direct link's or a page's video, and so the same file name.
                 ydl.add_post_processor(UrlKeyedIdPP(), when="pre_process")
                 ydl.add_post_processor(DirectLinkTypePP(), when="pre_process")
-            info = cast(dict[str, Any], ydl.extract_info(url, download=False))
+            try:
+                info = cast(dict[str, Any], ydl.extract_info(url, download=False))
+            finally:
+                # While the cookies this look was made with are still there to be asked.
+                login_site, login_state = login_in_use(ydl, url, options, log.warnings)
             output_name = ""
             if "entries" not in info and has_media:
                 try:
@@ -497,14 +513,11 @@ def inspect_once(url: str, options: DownloadOptions, refusals: impersonation.Ref
                 except Exception:
                     output_name = ""
     except Exception as exc:
-        advice = impersonation.advice(options.other_sites)
-        return {"url": url, "error": humanize_ytdlp_error(str(exc), url, advice, refusals.addresses)}, refusal_in([str(exc)], log.warnings)
+        return failed(str(exc))
     formats = listed_formats(info)
     if "entries" not in info and not formats:
         # Removed, private, members-only, age-gated or blocked: yt-dlp was told not to fail, so it only warned.
-        reason = find_unplayable_reason(log.warnings)
-        advice = impersonation.advice(options.other_sites)
-        return {"url": url, "error": humanize_ytdlp_error(reason, url, advice, refusals.addresses)}, refusal_in([reason], log.warnings)
+        return failed(find_unplayable_reason(log.warnings))
 
     report: LinkReport = {
         "url": url,
@@ -539,6 +552,9 @@ def inspect_once(url: str, options: DownloadOptions, refusals: impersonation.Ref
     report["is_playlist"] = False
     report["is_live"] = info.get("live_status") == "is_live"
     report["details"] = format_video_details(info)
+    if login_state == LOGIN_STALE:
+        # The link was read all the same, as someone who is not logged in: the download would be too.
+        report["details"].insert(0, with_site(LOGIN_NO_LONGER_VALID, login_site))
     report["resolutions"] = collect_resolutions(formats)
     report["manual_rows"] = flatten_subtitle_tracks(info.get("subtitles"))
     report["auto_rows"] = flatten_subtitle_tracks(info.get("automatic_captions"))
@@ -670,6 +686,33 @@ def check_youtube_login(login: LoginSource, network: Optional[NetworkOptions] = 
     if logged_in:
         return "success", "已登入 YouTube。如果會員影片仍被拒絕，代表這個帳號沒有該頻道的會員資格。"
     return "warning", "讀到登入資訊，但無法向 YouTube 確認是否有效，可以直接試著下載。"
+
+
+def told_of_site_login(found: SiteLogin) -> str:
+    """One line on a site's login as cookies hold it: that it is there and until when, or that it is not. Never what
+    the cookies hold."""
+    if not found.present:
+        return f"{found.site}：沒有登入資料。"
+    until = f"到期日 {datetime.fromtimestamp(found.expires).strftime('%Y-%m-%d')}" if found.expires else "沒有到期日"
+    return f"{found.site}：cookies 裡有登入資料（{until}）。這裡不向 {found.site} 確認是否仍然有效，解析連結或下載時才知道。"
+
+
+def check_logins(login: LoginSource, network: Optional[NetworkOptions] = None) -> list[tuple[str, str]]:
+    """What the owner's login holds for each site whose login can be told from cookies, as a Streamlit alert level and a
+    message for each: YouTube, which is then asked whether it still takes the login, and the sites of
+    videocap.sites.LOGIN_COOKIES, whose cookies are read and which are asked nothing."""
+    if not login.is_used:
+        return []
+    try:
+        with yt_dlp.YoutubeDL(cast(Any, build_base_options(YtDlpLogCollector(), 1, login))) as ydl:
+            youtube = bool(cast(Any, ydl).get_info_extractor("Youtube").is_authenticated)
+            others = [site_login(cast(Any, ydl).cookiejar, site) for site in LOGIN_COOKIES]
+    except Exception as exc:
+        return [("error", humanize_ytdlp_error(str(exc)))]
+    if not youtube and not any(found.present for found in others):
+        return [("warning", NO_KNOWN_LOGIN_MESSAGE)]
+    results = [check_youtube_login(login, network) if youtube else ("info", "YouTube：沒有登入資料。")]
+    return [*results, *(("info", told_of_site_login(found)) for found in others)]
 
 
 def check_youtube_reachable(network: Optional[NetworkOptions] = None) -> tuple[bool, str]:

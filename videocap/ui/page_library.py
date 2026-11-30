@@ -365,7 +365,7 @@ def render_library_page(ctx: AppContext) -> None:
         )
     elif len(shown) > 1 and st.checkbox("顯示打包下載", key="library_show_bundle"):
         render_bundle_download_button(
-            [entry.path for entry in shown], f"打包目前列出的 {len(shown)} 個檔案.zip", "youtube_library.zip", "library_bundle", BUNDLE_MAX_BYTES
+            [entry.path for entry in shown], f"打包目前列出的 {len(shown)} 個檔案.zip", "videocap_library.zip", "library_bundle", BUNDLE_MAX_BYTES
         )
 
     render_partial_cleanup(ctx, root, scan)

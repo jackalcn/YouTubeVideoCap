@@ -26,7 +26,7 @@ from test_ui_download import (  # noqa: F401
     texts,
     wait_until,
 )
-from videocap.config import LOCAL_RUN_GUIDE_URL
+from videocap.config import APP_NAME, LOCAL_RUN_GUIDE_URL
 from videocap.jobs import ACTIVE_STATES, DONE
 from videocap.options import OTHER_SITES_OWNER_ONLY_MESSAGE
 from videocap.services import SUBSCRIPTION_YOUTUBE_ONLY_MESSAGE
@@ -73,13 +73,14 @@ def test_the_owner_is_shown_how_to_paste_another_sites_link() -> None:
     app = run_page("download")
     box = app.text_area(key="keep_url_input")
     assert box.label == "影片網址"
-    assert "vimeo.com" in box.placeholder and ".mp4" in box.placeholder
+    assert "facebook.com" in box.placeholder and "instagram.com" in box.placeholder and ".mp4" in box.placeholder
     assert "直接連結" in texts(app.caption)
 
 
 def test_the_owner_is_told_that_other_sites_links_need_their_scheme() -> None:
+    # YouTube's home page holds no video, and is one of the things this is said of.
     app = paste(run_page("download"), "https://www.youtube.com/")
-    assert "不是可下載的 YouTube 影片、播放清單或頻道連結" in texts(app.warning)
+    assert "不是可下載的連結" in texts(app.warning) and "YouTube 的連結要是影片、播放清單或頻道" in texts(app.warning)
     assert "其他網站的連結請以 http:// 或 https:// 開頭" in texts(app.warning)
 
 
@@ -398,7 +399,9 @@ def test_the_login_section_speaks_of_the_site_being_downloaded(monkeypatch: pyte
     assert "正在下載的網站" in str(login.help) and "cookies.txt" in str(login.help)
     login.set_value("browser").run()
     assert "交給 yt-dlp" in texts(app.caption) and "正在下載的網站" in texts(app.caption)
-    assert "只檢查 YouTube" in str(button(app, "確認登入狀態").help)
+    # The owner's check tells of the sites whose login cookies can tell, and says which of them it asks.
+    check_help = str(button(app, "確認登入狀態").help)
+    assert "向 YouTube 確認" in check_help and "Facebook、Instagram" in check_help and "只讀 cookies" in check_help
 
 
 @pytest.mark.parametrize("public", [False, True])
@@ -461,3 +464,94 @@ def test_editing_a_subscription_to_another_site_says_why_it_cannot_be_saved(tmp_
     assert not app.exception, app.exception
     assert SUBSCRIPTION_YOUTUBE_ONLY_MESSAGE in texts(app.error)
     assert services().storage.get_subscription(subscription_id).title == "Vimeo channel"
+
+
+# The home page is not named after one site, and Facebook's and Instagram's links are the owner's to download
+
+FB_SHARE = "https://www.facebook.com/share/v/1AbCdEfGhI/"
+IG_SHARE = "https://www.instagram.com/share/reel/BAbCdEfGhI"
+# A made-up cookie's value, which must show nowhere on the page.
+COOKIE_VALUE = "made-up-cookie-value-9f3a"
+
+
+def hero(app: AppTest) -> str:
+    return " ".join(str(item.value) for item in app.markdown if "hero-" in str(item.value))
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_the_home_page_is_not_named_after_youtube(monkeypatch: pytest.MonkeyPatch, public: bool) -> None:
+    if public:
+        public_mode(monkeypatch)
+    app = run_page("download")
+    assert f"<div class='hero-title'>{APP_NAME}</div>" in hero(app)
+    assert "YouTube" not in hero(app) and "youtube" not in APP_NAME.lower()
+    box = app.text_area(key="keep_url_input")
+    hints = texts(app.caption)
+    if public:
+        # With the title silent on it, a visitor is told here what this host downloads from.
+        assert "這個主機只能下載 YouTube" in hints
+        assert "facebook" not in str(box.placeholder).lower() and "instagram" not in str(box.placeholder).lower()
+    else:
+        assert "支援 YouTube、Facebook、Instagram 和其他影片網站的連結" in hints
+        assert "https://www.facebook.com/reel/" in str(box.placeholder) and "https://www.instagram.com/reel/" in str(box.placeholder)
+
+
+def test_the_owner_sees_a_share_link_named_for_its_site_and_not_set_aside() -> None:
+    app = paste(run_page("download"), f"{URL}\n{FB_SHARE}?mibextid=AbC123\n{IG_SHARE}")
+    detected = texts(app.caption)
+    assert "Facebook 1 個連結" in detected and "Instagram 1 個連結" in detected
+    # An ordinary page among video links waits to be ticked; these are not ordinary pages.
+    assert not [box for box in app.checkbox if "一般網頁" in str(box.label)]
+    download(app, URL, FB_SHARE, IG_SHARE)
+    # What the share button added is gone from the link that is kept.
+    assert queued_urls() == [URL, FB_SHARE, IG_SHARE]
+
+
+def test_what_cannot_be_read_as_a_link_is_not_called_a_youtube_link_to_the_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = paste(run_page("download"), "vimeo.com/76979871")
+    said = plain(texts(app.warning))
+    assert "以下內容不是可下載的連結：vimeo.com/76979871。" in said and "不是可下載的 YouTube" not in said
+    # A visitor's every link is YouTube's, and is told so.
+    public_mode(monkeypatch)
+    app = paste(run_page("download"), "vimeo.com/76979871")
+    assert "不是可下載的 YouTube 影片、播放清單或頻道連結" in plain(texts(app.warning))
+
+
+def uploaded_cookies(*cookies: tuple[str, str]) -> bytes:
+    lines = ["# Netscape HTTP Cookie File"]
+    lines += [f"{domain}\tTRUE\t/\tTRUE\t4102488000\t{name}\t{COOKIE_VALUE}" for domain, name in cookies]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def check_login(app: AppTest, cookies: bytes) -> AppTest:
+    app.session_state["keep_login_method"] = "cookies"
+    app.session_state["cookies_bytes"] = cookies
+    app.run()
+    button(app, "確認登入狀態").click().run()
+    assert not app.exception, app.exception
+    return app
+
+
+def test_the_owners_login_check_shows_each_sites_login_and_no_cookies_value() -> None:
+    # No YouTube login among them, so nothing is asked of any site.
+    app = check_login(run_page("download"), uploaded_cookies((".facebook.com", "c_user"), (".facebook.com", "xs"), (".vimeo.com", "vimeo")))
+    shown = [str(item.value) for item in app.info]
+    assert shown[0] == "YouTube：沒有登入資料。"
+    assert shown[1].startswith("Facebook：cookies 裡有登入資料（到期日 2100-01-01）。")
+    assert shown[2] == "Instagram：沒有登入資料。"
+    assert not texts(app.error)
+    everything = " ".join(str(item.value) for kind in (app.info, app.warning, app.error, app.success, app.caption, app.markdown) for item in kind)
+    assert COOKIE_VALUE not in everything
+
+
+def test_a_visitors_login_check_is_of_youtube_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    import videocap.ui.sidebar as sidebar
+
+    public_mode(monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr(sidebar, "check_youtube_login", lambda *args, **kwargs: asked.append("youtube") or ("success", "已登入 YouTube。"))
+    monkeypatch.setattr(sidebar, "check_logins", lambda *args, **kwargs: asked.append("every site") or [])
+    app = check_login(run_page("download"), uploaded_cookies((".facebook.com", "c_user"), (".facebook.com", "xs")))
+    assert asked == ["youtube"]
+    assert "已登入 YouTube。" in texts(app.success) and "Facebook" not in texts(app.info)
+    assert "只檢查 YouTube" in str(button(app, "確認登入狀態").help)

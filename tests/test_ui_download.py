@@ -1083,10 +1083,17 @@ def test_imported_big5_files_keep_their_links(monkeypatch: pytest.MonkeyPatch) -
     assert state["keep_url_input"].splitlines() == ["https://youtu.be/jNQXAC9IVRw"]
 
 
-def test_rejected_entries_are_described_as_not_downloadable() -> None:
+@pytest.mark.parametrize(
+    ("public", "said"),
+    [(False, "不是可下載的連結"), (True, "不是可下載的 YouTube 影片、播放清單或頻道連結")],
+)
+def test_rejected_entries_are_described_as_not_downloadable(monkeypatch: pytest.MonkeyPatch, public: bool, said: str) -> None:
+    # The owner's links may be to any site; a visitor's are all YouTube's.
+    if public:
+        public_mode(monkeypatch)
     app = run_page("download")
     app.text_area(key="keep_url_input").set_value("https://www.youtube.com/").run()
-    assert "不是可下載的 YouTube 影片、播放清單或頻道連結" in texts(app.warning)
+    assert said in texts(app.warning)
 
 
 # platform:11 - Linux reads Chromium-family logins only with a desktop keyring
@@ -1164,7 +1171,10 @@ def test_the_login_check_uses_the_proxy_only_for_this_machines_owner(
 
     if public:
         public_mode(monkeypatch)
-    seen = record_network(monkeypatch, sidebar, "check_youtube_login", ("success", "已登入"))
+        seen = record_network(monkeypatch, sidebar, "check_youtube_login", ("success", "已登入"))
+    else:
+        # The owner's check is of every site whose login cookies can tell, and YouTube is one of them.
+        seen = record_network(monkeypatch, sidebar, "check_logins", [("success", "已登入")])
     app = run_with_settings("download", proxy=PROXY)
     app.session_state["keep_login_method"] = "cookies"
     app.session_state["cookies_bytes"] = b"# Netscape HTTP Cookie File\n"

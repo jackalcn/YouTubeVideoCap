@@ -338,7 +338,7 @@ def render_final_download_actions(found: list[tuple[DownloadedItem, list[Path]]]
         render_bundle_download_button(
             [path for _, paths in found for path in paths],
             label=f"全部打包下載.zip（{len(found)} 部）",
-            file_name="youtube_downloads.zip",
+            file_name="videocap_downloads.zip",
             key=f"{key_base}_all_bundle",
         )
         for index, (item, paths) in enumerate(found):
@@ -409,8 +409,10 @@ def render_low_disk_notice() -> None:
 
 
 def find_login_problem_for(urls: list[str], login: LoginSource) -> str:
-    """Says why this login cannot work for these links, or returns an empty string. Only a YouTube login can be read
-    from cookies, so links to other sites go unchecked: the cookies may well hold their site's login."""
+    """Says why this login cannot work for these links, or returns an empty string. Only YouTube's links are held back
+    for want of a login among the cookies. Links to other sites go unchecked: the cookies may well hold their site's
+    login, and the sites whose login can be told from cookies (Facebook, Instagram) have videos that need none. A link
+    that does fail for want of a login says what the cookies held: see downloader.login_in_use."""
     if not any(is_youtube_url(url) for url in urls):
         return ""
     return find_login_problem(login)

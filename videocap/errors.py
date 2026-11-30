@@ -5,7 +5,7 @@ import re
 from typing import Iterable, NamedTuple, Optional, Sequence
 
 from videocap.config import FRAGMENT_FAILURES_LIMIT
-from videocap.sites import SITE_NAMES, extractor_for, host_of, is_media_link, is_youtube_url, site_label
+from videocap.sites import HOST_SITES, LOGIN_COOKIES, SITE_NAMES, extractor_for, host_of, is_media_link, is_youtube_url, site_label, site_of_host
 
 
 JS_RUNTIME_HINT = (
@@ -67,6 +67,19 @@ LEADING_TAG_RE = re.compile(r"\[([^\]]+)\]")
 YOUTUBE_PREFIX = "youtube"
 # The two messages that name no extractor, only the link nothing could read.
 UNREADABLE_LINK_RE = re.compile(r"(?:unsupported url: |found for url )(\S+)")
+# A site that wants a login, in any of the words a site or yt-dlp has for it.
+LOGIN = "login"
+# A site that let a few requests through without a login and then no more.
+ANONYMOUS_LIMIT = "anonymous_limit"
+# A link of a site in videocap.sites.HOST_SITES that yt-dlp could make nothing of. A share link of such a site is
+# followed to where it leads: to the page of a video, to a page of another kind, or to the site's login page.
+HOST_SITE_LINK = r"(?:unsupported url: |found for url )https?://(?:[\w-]+\.)?"
+LOGIN_PAGE_RE = re.compile(HOST_SITE_LINK + r"(?:facebook\.com/(?:login|checkpoint)|instagram\.com/accounts/login)")
+HOST_SITE_PAGE_RE = re.compile(HOST_SITE_LINK + "(?:" + "|".join(re.escape(domain) for domain, _ in HOST_SITES) + ")/")
+# How yt-dlp's warning goes on, after the site's name, when the cookies it was given hold a login the site no longer
+# takes: "The provided Instagram account cookies are no longer valid". It then reads the link as someone who is not
+# logged in.
+STALE_LOGIN_MARKER = "account cookies are no longer valid"
 # A site's name in a hint already given, which is short and holds no sentence's punctuation. A Latin name has a space
 # on either side of it, which counts.
 SITE_NAME_LENGTH = 38
@@ -141,6 +154,14 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
     # yt-dlp's own lists of sites it refuses. Their words also say "will NOT be supported" and "DRM protected".
     Hint("drm_site", ("known to use drm protection",), "這個網站的影片都受 DRM 版權保護，無法下載。"),
     Hint("refused_site", ("primarily used for piracy", "this website is not supported"), "yt-dlp 不支援這個網站，所以無法下載。"),
+    # Before everything a request can fail of: yt-dlp marks this extractor as not working, so whatever it fails with,
+    # what the person can do is the same.
+    Hint(
+        "profile_listing",
+        (re.compile(r"\[instagram:user\]"),),
+        None,
+        "{site}的帳號頁面列不出影片：yt-dlp 目前把這項功能標示為失效。請貼單一貼文或 Reels 的連結。",
+    ),
     # Before every hint of a refusal below: it quotes the last fragment's failure, an HTTP 403 or 429 among them, and
     # would then be told as a refusal of the link itself.
     Hint(
@@ -221,6 +242,13 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
         youtube_only=True,
     ),
     Hint("drm", ("drm protected",), "此影片受 DRM 保護，無法下載。"),
+    # Before the limit and the login below: yt-dlp's words for it speak of a rate limit, and end in its advice on cookies.
+    Hint(
+        ANONYMOUS_LIMIT,
+        ("rate-limit for accessing posts anonymously",),
+        None,
+        "{site}限制了沒有登入的存取次數，這次被擋下了。請在左側「會員登入」登入後再試，或隔一段時間再試。",
+    ),
     Hint(
         RATE_LIMIT,
         ("rate-limited", "http error 429", "too many requests", "try again later"),
@@ -248,6 +276,13 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
         ("http error 416", "requested range not satisfiable"),
         "續傳失敗：這部影片的暫存檔已經對不上。請到下載資料夾刪除對應的 .part 檔後重新下載。",
     ),
+    # The site's own words follow in yt-dlp's message, in whatever language the site answered in.
+    Hint(
+        "site_says_unavailable",
+        ("the video is not available, facebook said",),
+        None,
+        "{site}表示這部影片無法觀看：可能已經刪除、設為不公開，或要登入有權限的帳號才看得到。",
+    ),
     Hint(
         "unavailable",
         ("video unavailable", "video is unavailable", "no longer available", "has been removed", "has been terminated"),
@@ -255,7 +290,7 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
     ),
     # After every hint above that names what the login is for: yt-dlp adds its advice about cookies to all of those.
     Hint(
-        "login",
+        LOGIN,
         (
             "for the authentication",
             "to provide account credentials",
@@ -286,6 +321,12 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
     Hint("upcoming", ("will begin in", "premieres in"), "直播或首播尚未開始，開始後才能下載。"),
     Hint("not_live", ("not currently live",), "這個頻道目前沒有在直播。"),
     Hint("format_unavailable", ("requested format is not available",), "找不到符合條件的影片格式，請改選其他畫質。"),
+    Hint(
+        "no_video_in_post",
+        ("there is no video in this post",),
+        None,
+        "這則{site}貼文裡沒有影片（只有照片）。App 只下載影片，照片不會下載。",
+    ),
     Hint(
         "no_formats",
         ("no video formats found",),
@@ -319,6 +360,16 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
         youtube_only=True,
     ),
     Hint("truncated_link", ("looks truncated",), "網址不完整，請重新複製完整網址。"),
+    # Before the link that nothing could read, which these two are to yt-dlp: a share link that led to the site's login
+    # page, told in the words of the login above, and a page of the site that is no video's.
+    Hint(LOGIN, (LOGIN_PAGE_RE,), None, "{site}需要登入才能下載這部影片，" + OTHER_SITE_LOGIN + "。"),
+    Hint(
+        "unsupported_page",
+        (HOST_SITE_PAGE_RE,),
+        None,
+        "{site}的這種連結無法下載：yt-dlp 只認得單一影片、Reels 和貼文的連結，照片、帳號首頁或粉絲專頁這類頁面不行。"
+        "如果這是分享連結，請在瀏覽器打開它，再複製網址列的網址貼上；要登入才看得到的內容，請先在左側「會員登入」登入。",
+    ),
     Hint(
         UNREADABLE_LINK,
         ("no suitable extractor", "unsupported url"),
@@ -399,21 +450,24 @@ def site_in_message(cleaned: str, url: str = "") -> Optional[str]:
             return None
         key = extractor_keys().get(name)
         if key is not None:
-            return site_named(key)
+            return site_named(key, url)
     link = UNREADABLE_LINK_RE.search(cleaned.lower())
     # A link without a host, as written without https://, is read as YouTube's: other sites' links need one.
     if link and host_of(link.group(1)) and not is_youtube_url(link.group(1)):
-        return UNNAMED_SITE
+        # The link in the message is where a share link led; the one it came from says whose it was as well.
+        return site_of_host(host_of(link.group(1))) or site_of_host(host_of(url)) or UNNAMED_SITE
     if host_of(url) and not is_youtube_url(url):
-        return site_named(extractor_for(url) or "generic")
+        return site_named(extractor_for(url) or "generic", url)
     return None
 
 
-def site_named(key: str) -> Optional[str]:
+def site_named(key: str, url: str = "") -> Optional[str]:
+    """The site an extractor is of, as hints name it. The link says it for the extractor that reads any page, when the
+    link is of a site known by its host alone (see videocap.sites.HOST_SITES)."""
     if key.lower().startswith(YOUTUBE_PREFIX):
         # YouTube's videos in a web archive, still YouTube's.
         return None
-    label = site_label(key)
+    label = site_label(key, url)
     # A direct link's or an ordinary page's extractor is named after the link, which the hint does not repeat.
     return label if label in {known for _, known in SITE_NAMES} else UNNAMED_SITE
 
@@ -540,6 +594,41 @@ def add_overridden_referer_advice(message: str, owner: str, computed: str) -> st
         return message
     advice = REFERER_OVER_THE_PLAYERS.format(owner=owner, computed=computed)
     return message if advice in message else f"{message}\n\n{advice}"
+
+
+# What a person is told after a site's word that it wants a login, of the login they did give: by what the cookies in
+# use hold for that site, which is read without asking the site anything.
+LOGIN_NOT_IN_COOKIES = "目前選的登入資料裡沒有{site}的登入。請先在那個瀏覽器登入{site}，或重新匯出包含{site}的 cookies.txt，再試一次。"
+LOGIN_REFUSED_ANYWAY = "這次已經帶著{site}的登入資料，仍然被拒絕：登入可能已經失效，或這個帳號沒有權限看這則內容（不公開的帳號要先追蹤）。"
+LOGIN_NO_LONGER_VALID = "cookies 裡的{site}登入已經失效，這次是以未登入的方式讀取的。請重新登入{site}，再匯出 cookies.txt 或重新選擇瀏覽器。"
+# For someone who is not logged in, yt-dlp sends its main question about an Instagram post only when it can pass for
+# a browser; without that it is left with what the post's page gives away.
+LOGIN_OR_A_BROWSER = "沒有登入時，yt-dlp 對{site}貼文的主要查詢只在可以模擬瀏覽器時才會送出。"
+NO_LOGIN, LOGIN_MISSING, LOGIN_PRESENT, LOGIN_STALE = "", "missing", "present", "stale"
+LOGIN_STATE_ADVICE = {LOGIN_MISSING: LOGIN_NOT_IN_COOKIES, LOGIN_PRESENT: LOGIN_REFUSED_ANYWAY, LOGIN_STALE: LOGIN_NO_LONGER_VALID}
+LOGIN_KINDS = (LOGIN, ANONYMOUS_LIMIT)
+SITES_READ_AS_A_BROWSER = ("Instagram",)
+
+
+def login_advice(site: str, state: str, browser_advice: str = "") -> str:
+    """What to add to a failure for want of a login to this site: `state` is what the cookies in use hold for it, one
+    of the four above, and `browser_advice` is videocap.impersonation.advice's, empty once the app can pass for a
+    browser. "" for a site whose login cookies are not known here."""
+    if site not in LOGIN_COOKIES:
+        return ""
+    parts = [with_site(LOGIN_STATE_ADVICE[state], site)] if state in LOGIN_STATE_ADVICE else []
+    if browser_advice and site in SITES_READ_AS_A_BROWSER and state != LOGIN_PRESENT:
+        parts.append(with_site(LOGIN_OR_A_BROWSER, site) + browser_advice)
+    return "".join(parts)
+
+
+def add_login_advice(message: str, site: str, state: str, browser_advice: str = "") -> str:
+    """A site's word that it wants a login, with a word on the login that was given. Any other failure, and a site
+    whose login cookies are not known here, leaves the message as it is."""
+    if failure_kind(message) not in LOGIN_KINDS:
+        return message
+    advice = login_advice(site, state, browser_advice)
+    return message if not advice or advice in message else f"{message}\n\n{advice}"
 
 
 def classify_failure(message: str) -> Optional[tuple[Hint, str]]:
