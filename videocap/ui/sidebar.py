@@ -33,7 +33,7 @@ from videocap.config import (
     VIDEO_QUALITY_OPTIONS,
 )
 from videocap.errors import JS_RUNTIME_HINT, REFERER_IS_A_STREAM
-from videocap.inspector import check_youtube_login
+from videocap.inspector import check_logins, check_youtube_login
 from videocap.library import folder_creation_problem
 from videocap.options import (
     BITRATE_AUDIO_FORMATS,
@@ -73,8 +73,14 @@ CONNECTION_SETTINGS = ("player_client", "ytdlp_extra_args")
 OWNER_LOGIN_HELP = (
     "下載會員專屬、年齡限制或私人影片，或部分網站要登入才有的高畫質時使用。"
     "瀏覽器的登入狀態或 cookies.txt 對正在下載的網站都有效：先在瀏覽器登入那個網站，或匯出那個網站的 cookies.txt。"
-    "YouTube 等網站不開放第三方用帳號密碼登入，所以這裡使用瀏覽器的登入狀態。"
+    "YouTube、Facebook、Instagram 等網站都不開放第三方用帳號密碼登入，所以這裡使用瀏覽器的登入狀態。"
 )
+# What 確認登入狀態 does for this machine's owner, whose login may be to another site, and for anyone else.
+OWNER_LOGIN_CHECK_HELP = (
+    "向 YouTube 確認登入是否仍然有效，並看 cookies 裡有沒有 Facebook、Instagram 的登入資料（只讀 cookies，不連到這兩個網站）。"
+    "其他網站的登入無法在這裡確認，請直接解析連結或下載試試。"
+)
+VISITOR_LOGIN_CHECK_HELP = "只檢查 YouTube 的登入狀態。"
 VISITOR_LOGIN_HELP = "下載已加入會員的頻道影片、年齡限制或私人影片時需要登入。YouTube 不開放第三方用帳號密碼登入，所以這裡使用瀏覽器的登入狀態。"
 BROWSER_COOKIES_NOTE = f"選「{LOGIN_BROWSER}」時，這個瀏覽器的 cookies 會交給 yt-dlp，用來登入正在下載的網站。"
 YOUTUBE_ONLY_NOTE = "只對 YouTube 有效。"
@@ -635,17 +641,19 @@ def render_login_settings(ctx: AppContext) -> None:
             "確認登入狀態",
             width="stretch",
             disabled=method == "cookies" and current_cookie_bytes() is None,
-            # It asks YouTube's own home page; other sites differ too much for one check.
-            help="只檢查 YouTube 的登入狀態。" + ("其他網站的登入無法在這裡確認，請直接解析連結或下載試試。" if ctx.trusted else ""),
+            # It asks YouTube's own home page. The owner is also told of the sites whose login cookies are known, by
+            # the cookies alone; other sites differ too much for one check.
+            help=OWNER_LOGIN_CHECK_HELP if ctx.trusted else VISITOR_LOGIN_CHECK_HELP,
         )
         if check_login:
             with public_request_slot(ctx) as allowed:
                 if allowed:
                     with temporary_cookie_file(current_cookie_bytes()) as cookie_file:
-                        login_level, login_message = check_youtube_login(
-                            LoginSource(cookie_file, current_browser()), network=network_options(collect_settings(), ctx.limits)
-                        )
-                    {"success": st.success, "warning": st.warning, "error": st.error}[login_level](login_message)
+                        login = LoginSource(cookie_file, current_browser())
+                        network = network_options(collect_settings(), ctx.limits)
+                        found = check_logins(login, network=network) if ctx.trusted else [check_youtube_login(login, network=network)]
+                    for login_level, login_message in found:
+                        {"success": st.success, "warning": st.warning, "error": st.error, "info": st.info}[login_level](login_message)
         st.caption(
             "cookies 等同登入憑證：App 不會另存，上傳的暫存檔在任務結束時刪除。"
             "yt-dlp 官方提醒帳號有被暫時或永久封鎖的風險，請控制下載量；登入時任務會逐一執行，每個檔案間隔 5–10 秒。"
@@ -681,7 +689,7 @@ def render_cookie_upload(ctx: AppContext) -> None:
     with st.expander("如何匯出 cookies.txt"):
         st.markdown(COOKIE_EXPORT_STEPS)
         if ctx.trusted:
-            st.caption("其他網站的做法相同：登入那個網站後，在它的頁面用同一個擴充功能匯出 cookies。第 2 步只適用於 YouTube。")
+            st.caption("其他網站（例如 Facebook、Instagram）的做法相同：登入那個網站後，在它的頁面用同一個擴充功能匯出 cookies。第 2 步只適用於 YouTube。")
 
 
 def render_tool_warnings(ctx: AppContext) -> None:

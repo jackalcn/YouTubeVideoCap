@@ -159,7 +159,7 @@ def test_rejected_links_are_named_and_nothing_starts() -> None:
     # A name before "@" would let the link pose as YouTube's.
     app.text_area(key="keep_url_input").set_value(f"{URL}\nhttps://www.youtube.com@evil.example/video").run()
     button(app, "開始下載").click().run()
-    assert "不是可下載的 YouTube" in texts(app.error)
+    assert "不是可下載的連結" in texts(app.error) and "evil" in texts(app.error)
     assert services_of(app).manager.list_jobs() == []
 
 
