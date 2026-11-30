@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 
-APP_NAME = "YouTube影片下載平台"
+APP_NAME = "影片下載平台"
 APP_VERSION = "v2026.11.29.1"
 APP_UPDATED_AT = "2026-11-29"
 DEPLOY_VERIFY_MIN_COMMIT = "7f71b98"
@@ -234,6 +234,11 @@ LOGIN_BROWSERS = {
 LOGGED_IN_MIN_SLEEP_SECONDS = 5
 LOGGED_IN_MAX_SLEEP_SECONDS = 10
 NO_LOGIN_COOKIES_MESSAGE = "沒有讀到 YouTube 的登入資訊。請確認這個瀏覽器已登入 YouTube，或重新匯出 cookies.txt。"
+# For this machine's owner, whose login may be to another site: these three are the ones cookies can be read for.
+NO_KNOWN_LOGIN_MESSAGE = (
+    "沒有讀到 YouTube、Facebook 或 Instagram 的登入資料。請確認這個瀏覽器已登入要下載的網站，或重新匯出 cookies.txt。"
+    "其他網站的登入無法在這裡確認，請直接解析連結或下載試試。"
+)
 EXPIRED_LOGIN_MESSAGE = "YouTube 帳號的登入已失效，請重新在瀏覽器登入，或重新匯出 cookies.txt。"
 COOKIE_EXPORT_STEPS = """
 1. 開啟瀏覽器的無痕／私密視窗，登入已加入會員的 YouTube 帳號。

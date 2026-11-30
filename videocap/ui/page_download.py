@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import streamlit as st
 
 from videocap.config import (
+    APP_NAME,
     CLOUD_ABANDON_AFTER_SECONDS,
     CLOUD_MAX_INSPECT_LINKS,
     LOCAL_MAX_INSPECT_LINKS,
@@ -72,17 +73,22 @@ PARSED_INPUT_KEY = "parsed_link_input"
 INCLUDE_PAGES_KEY = "keep_include_pages"
 INCLUDE_PAGES_FOR_KEY = "keep_include_pages_for"
 LISTED_LINKS = 10
-VISITOR_PLACEHOLDER = "每行一個，或直接貼上包含連結的整段文字\nhttps://www.youtube.com/watch?v=...\nhttps://www.youtube.com/playlist?list=...\n@頻道代號"
-OWNER_PLACEHOLDER = f"{VISITOR_PLACEHOLDER}\nhttps://vimeo.com/...\nhttps://example.com/video.mp4"
-VISITOR_LINK_HINT = "支援影片、Shorts、播放清單與頻道連結，也可以直接貼影片 ID 或 @頻道代號。"
+LINKS_PLACEHOLDER = "每行一個，或直接貼上包含連結的整段文字"
+VISITOR_PLACEHOLDER = f"{LINKS_PLACEHOLDER}\nhttps://www.youtube.com/watch?v=...\nhttps://www.youtube.com/playlist?list=...\n@頻道代號"
+OWNER_PLACEHOLDER = (
+    f"{LINKS_PLACEHOLDER}\nhttps://www.youtube.com/watch?v=...\nhttps://www.facebook.com/reel/...\n"
+    "https://www.instagram.com/reel/...\nhttps://example.com/video.mp4"
+)
+# The page's title no longer says which site, so a visitor is told here what this host downloads from.
+VISITOR_LINK_HINT = "這個主機只能下載 YouTube：支援影片、Shorts、播放清單與頻道連結，也可以直接貼影片 ID 或 @頻道代號。"
 OWNER_LINK_HINT = (
-    "支援 YouTube 的影片、Shorts、播放清單與頻道連結（也可以直接貼影片 ID 或 @頻道代號），"
-    "以及其他影片網站的連結和 .mp4、.webm、.m3u8 等直接連結。"
+    "支援 YouTube、Facebook、Instagram 和其他影片網站的連結，以及 .mp4、.webm、.m3u8 等直接連結。"
+    "YouTube 也可以貼播放清單、頻道連結、影片 ID 或 @頻道代號。"
 )
 
 
 def render_hero(ctx: AppContext) -> None:
-    st.markdown("<div class='hero-title'>YouTube影片下載平台</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='hero-title'>{APP_NAME}</div>", unsafe_allow_html=True)
     st.markdown(
         "<div class='hero-subtitle'>貼上影片、播放清單或頻道連結，一站式下載影片、音訊與字幕</div>",
         unsafe_allow_html=True,
@@ -167,11 +173,11 @@ def list_parameter_note(ctx: AppContext, urls: list[str], expand_playlist: bool)
 
 def rejected_links_message(ctx: AppContext, rejected: list[str]) -> str:
     # Besides typos, these include YouTube's own pages that hold no video, such as its home page.
-    message = "以下內容不是可下載的 YouTube 影片、播放清單或頻道連結：" + "、".join(escape_markdown(entry) for entry in rejected)
+    entries = "、".join(escape_markdown(entry) for entry in rejected)
     if ctx.trusted:
         # Other sites' links count only with their scheme, so that a site's name in a sentence is not taken for one.
-        message += "。其他網站的連結請以 http:// 或 https:// 開頭。"
-    return message
+        return f"以下內容不是可下載的連結：{entries}。YouTube 的連結要是影片、播放清單或頻道；其他網站的連結請以 http:// 或 https:// 開頭。"
+    return f"以下內容不是可下載的 YouTube 影片、播放清單或頻道連結：{entries}"
 
 
 def blocked_links_message(count: int) -> str:
@@ -681,7 +687,7 @@ def render_batch_results(ctx: AppContext) -> None:
         render_bundle_download_button(
             all_paths,
             label=f"全部打包下載.zip（{len(jobs)} 個連結）",
-            file_name="youtube_downloads.zip",
+            file_name="videocap_downloads.zip",
             key=f"batch_bundle_{batch_id}",
         )
     for job in jobs:

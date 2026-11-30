@@ -6,8 +6,10 @@ from __future__ import annotations
 import functools
 import hashlib
 import ipaddress
-from typing import Any, Mapping, Optional
-from urllib.parse import urldefrag, urlparse, urlunparse
+import time
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping, Optional
+from urllib.parse import unquote, urldefrag, urlparse, urlunparse
 
 from videocap.config import YOUTUBE_HOSTS
 
@@ -21,6 +23,25 @@ STUDIO_HOST = "studio.youtube.com"
 # written: a direct link's signature stops working when a parameter is dropped, reordered or encoded another way.
 TRACKING_PREFIXES = ("utm_",)
 TRACKING_NAMES = frozenset({"fbclid", "gclid", "dclid", "msclkid", "igshid", "igsh", "yclid", "mc_cid", "mc_eid"})
+# Sites whose every link is theirs, whether or not yt-dlp has an extractor for its shape. What their own "share" buttons
+# give (facebook.com/share/..., fb.watch/..., instagram.com/share/...) has none: yt-dlp follows where such a link leads,
+# and the extractor of the page it leads to takes over.
+HOST_SITES = (("facebook.com", "Facebook"), ("fb.watch", "Facebook"), ("instagram.com", "Instagram"), ("instagr.am", "Instagram"))
+# What those sites' pages and share buttons add to a link to say who shared it and from where. Only on that site's own
+# links: another site may give these names a meaning. What names the video itself (v, story_fbid, id, fbid, set, href)
+# is not among them.
+SITE_TRACKING_NAMES = {
+    "Facebook": frozenset(
+        {"mibextid", "rdid", "share_url", "sfnsn", "extid", "ref", "refsrc", "_rdr", "paipv", "eav", "notif_id", "notif_t", "acontext"}
+    ),
+    # Which picture of a post was on screen. yt-dlp lists every video of the post whatever this says.
+    "Instagram": frozenset({"img_index"}),
+}
+# Names that come with an index after them: __cft__[0], which a link may also spell __cft__%5B0%5D.
+SITE_TRACKING_PREFIXES = {"Facebook": ("__cft__", "__xts__", "__tn__")}
+# The cookies that say a browser is logged in to a site, and the domain they are set for. yt-dlp's Instagram extractor
+# goes by the same one; Facebook sets its two together.
+LOGIN_COOKIES = {"Facebook": ("facebook.com", ("c_user", "xs")), "Instagram": ("instagram.com", ("sessionid",))}
 
 # Names that only a machine's own network answers to: its own (RFC 6761), those found on the local link (mDNS), and the
 # suffixes that home and office networks give their machines. None is a suffix of the public internet.
@@ -163,19 +184,32 @@ def is_youtube_url(url: str) -> bool:
     return is_youtube_host(host_of(url))
 
 
-def is_tracking_parameter(name: str) -> bool:
-    name = name.lower()
-    return name.startswith(TRACKING_PREFIXES) or name in TRACKING_NAMES
+def site_of_host(host: str) -> str:
+    """The site a host is one of, by its name alone: "Facebook" for fb.watch and for any host of facebook.com. "" for a
+    host of no site in HOST_SITES."""
+    host = host.lower()
+    return next((site for domain, site in HOST_SITES if host == domain or host.endswith(f".{domain}")), "")
+
+
+def is_tracking_parameter(name: str, site: str = "") -> bool:
+    """Whether a parameter of this name only says where a click came from. `site` is the site the link is of, by
+    site_of_host, whose own such names count on its links alone."""
+    # A name may be written encoded: __cft__%5B0%5D is __cft__[0].
+    name = unquote(name).lower()
+    if name.startswith(TRACKING_PREFIXES) or name in TRACKING_NAMES:
+        return True
+    return name in SITE_TRACKING_NAMES.get(site, ()) or name.startswith(SITE_TRACKING_PREFIXES.get(site, ()))
 
 
 def strip_tracking(url: str) -> str:
     """The link without the parameters known to track a click, and otherwise untouched."""
     try:
         parsed = urlparse(url)
+        site = site_of_host(parsed.hostname or "")
     except ValueError:
         return url
     parts = parsed.query.split("&") if parsed.query else []
-    kept = [part for part in parts if not is_tracking_parameter(part.partition("=")[0])]
+    kept = [part for part in parts if not is_tracking_parameter(part.partition("=")[0], site)]
     if len(kept) == len(parts):
         return url
     return urlunparse(parsed._replace(query="&".join(kept)))
@@ -225,13 +259,17 @@ def link_kind(url: str) -> str:
     extractor = extractor_for(url)
     if extractor == PROTECTED_EXTRACTOR:
         return "protected"
-    return "known" if extractor else "page"
+    # A share link of a site in HOST_SITES is that site's video, not a page that may or may not hold one.
+    return "known" if extractor or site_of_host(host) else "page"
 
 
 def site_label(extractor: str, url: str = "") -> str:
     """The site's name for the person, from the yt-dlp extractor that handled the link."""
     key = extractor.lower()
     if not key or key in URL_NAMED_EXTRACTORS:
+        named = site_of_host(host_of(url))
+        if named and not is_media_link(url):
+            return named
         host = host_of(url) or "其他網站"
         return f"{host}（直接連結）" if is_media_link(url) else f"{host}（一般網頁）"
     return next((name for prefix, name in SITE_NAMES if key.startswith(prefix)), extractor)
@@ -242,6 +280,36 @@ def site_of_url(url: str) -> str:
     if is_youtube_url(url):
         return "YouTube"
     return site_label(extractor_for(url), url)
+
+
+@dataclass(frozen=True)
+class SiteLogin:
+    """What a set of cookies holds of a site's login: whether it is there, and when it runs out. Never what the
+    cookies hold, which is as good as the account's password."""
+
+    site: str
+    present: bool
+    # Seconds since 1970, of the cookie that runs out first. None for a login with no date, and for none at all.
+    expires: Optional[float] = None
+
+
+def site_login(cookies: Iterable[Any], site: str, now: Optional[float] = None) -> SiteLogin:
+    """The login to this site among these cookies, which are http.cookiejar's. A cookie past its date, an empty one and
+    one set for another site do not count; a site that logs in with two cookies needs both."""
+    domain, names = LOGIN_COOKIES[site]
+    now = time.time() if now is None else now
+    found: dict[str, Optional[float]] = {}
+    for cookie in cookies:
+        cookie_domain = str(cookie.domain or "").lstrip(".").lower()
+        if cookie.name not in names or not cookie.value or not (cookie_domain == domain or cookie_domain.endswith(f".{domain}")):
+            continue
+        if cookie.expires and cookie.expires <= now:
+            continue
+        found[cookie.name] = float(cookie.expires) if cookie.expires else None
+    if not all(name in found for name in names):
+        return SiteLogin(site, False)
+    dated = [expires for expires in found.values() if expires]
+    return SiteLogin(site, True, min(dated) if dated else None)
 
 
 def url_keyed_id(raw_id: str, page_url: str, media_url: str = "") -> str:

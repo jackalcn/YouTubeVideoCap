@@ -53,9 +53,17 @@ from videocap.config import (
 from videocap.errors import (
     FRAGMENTS_FAILED_MARKER,
     JS_RUNTIME_HINT,
+    LOGIN_KINDS,
+    LOGIN_MISSING,
+    LOGIN_NO_LONGER_VALID,
+    LOGIN_PRESENT,
+    LOGIN_STALE,
+    NO_LOGIN,
+    STALE_LOGIN_MARKER,
     STREAM_EXPIRED,
     STREAM_EXPIRED_MARKER,
     STREAM_REFUSED,
+    add_login_advice,
     add_referer_advice,
     explain_missing_js_runtime,
     extract_failed_video_id,
@@ -64,6 +72,7 @@ from videocap.errors import (
     humanize_ytdlp_error,
     is_network_loss,
     warns_of_missing_js_runtime,
+    with_site,
 )
 from videocap.live import RecordingResult, record_live_stream, remove_if_empty, remove_quietly
 from videocap.library import is_intermediate_stream, probe_media
@@ -84,7 +93,17 @@ from videocap.options import (
 from videocap.page_streams import STREAM, PageStream, StreamSearch, holds_no_video
 from videocap.processes import end_process_tree, remove_when_released, tie_to_app, tied_popen_options
 from videocap.sidecars import release_time, set_file_times, write_comments_csv, write_live_chat_csv, write_music_tags, write_nfo
-from videocap.sites import MEDIA_SNIFF_BYTES, URL_NAMED_EXTRACTORS, host_of, is_youtube_url, media_extension_from_bytes, url_keyed_id
+from videocap.sites import (
+    LOGIN_COOKIES,
+    MEDIA_SNIFF_BYTES,
+    URL_NAMED_EXTRACTORS,
+    host_of,
+    is_youtube_url,
+    media_extension_from_bytes,
+    site_login,
+    site_of_host,
+    url_keyed_id,
+)
 from videocap.subtitles import READABLE_SUBTITLE_EXTENSIONS, cues_to_srt, cues_to_vtt, cut_cues, read_subtitle_file, write_transcript
 from videocap.tooling import format_bytes, format_duration, get_ffmpeg_status, get_free_disk_bytes
 
@@ -1312,6 +1331,32 @@ def refusal_in(messages: list[str], warnings: list[str]) -> str:
     return next((text for text in [*messages, *warnings] if FORBIDDEN_MARKER in text.lower()), messages[0] if messages else "")
 
 
+def login_in_use(ydl: Any, url: str, options: DownloadOptions, warnings: list[str]) -> tuple[str, str]:
+    """The site of the owner's link whose login cookies are known here, and what this run's cookies hold of its login:
+    one of videocap.errors' four states. ("", NO_LOGIN) for any other link. Only the cookies that yt-dlp has loaded
+    are looked at, for whether a login is among them: the site is asked nothing, and no cookie's value is read out."""
+    site = site_of_host(host_of(url)) if options.other_sites else ""
+    if site not in LOGIN_COOKIES:
+        return "", NO_LOGIN
+    if any(f"{site.lower()} {STALE_LOGIN_MARKER}" in warning.lower() for warning in warnings):
+        # yt-dlp took the login out of its cookies when the site refused it, so they no longer show it.
+        return site, LOGIN_STALE
+    if not options.login.is_used:
+        return site, NO_LOGIN
+    # Only cookies already loaded: a browser's that could not be read have failed the run in words of their own, and
+    # asking for them here would read the browser's store once more.
+    cookies = vars(ydl).get("cookiejar")
+    if cookies is None:
+        return site, NO_LOGIN
+    return site, LOGIN_PRESENT if site_login(cookies, site).present else LOGIN_MISSING
+
+
+def tell_of_login(messages: list[str], site: str, state: str, other_sites: bool) -> list[str]:
+    """Failures already put in words, with a word on the login in use added to those that are for want of one."""
+    browser_advice = impersonation.advice(other_sites) if site else ""
+    return [add_login_advice(message, site, state, browser_advice) for message in messages]
+
+
 def tell_of_human_check(message: str, url: str, options: DownloadOptions, refusals: impersonation.Refusals) -> tuple[str, str]:
     """What a person is told of a site's check for a person, in yt-dlp's words for the refusal, and the address that
     answered with the check, which is where it is to be passed. The site is named outright when it is not plainly
@@ -1875,6 +1920,7 @@ def download_once(
             stopped = True
         except LiveWaitExpired as exc:
             expired_wait = exc.msg
+        login_site, login_state = login_in_use(ydl, url, options, logger.warnings)
 
     stopped = stopped or watchdog.stopped
     if logger.cut_short or stopped:
@@ -1901,7 +1947,12 @@ def download_once(
 
     browser_advice = impersonation.advice(options.other_sites) if errors else ""
     refused = refusals.addresses if refusals else []
-    humanized = [humanize_ytdlp_error(message, url, browser_advice, refused) for message in errors]
+    humanized = tell_of_login(
+        [humanize_ytdlp_error(message, url, browser_advice, refused) for message in errors], login_site, login_state, options.other_sites
+    )
+    if login_state == LOGIN_STALE and not any(failure_kind(message) in LOGIN_KINDS for message in humanized):
+        # Told with the failure when the run failed for want of a login; a run that got through is told here.
+        notes.append(with_site(LOGIN_NO_LONGER_VALID, login_site))
     if wanted_wait and not wait_live and any(marker in message.lower() for message in errors for marker in UPCOMING_MARKERS):
         notes.append(LIVE_WAIT_NEEDS_FFMPEG_NOTE)
     if any(WHOLE_VIDEO_CUT_MARKER in warning for warning in logger.warnings):
@@ -2105,7 +2156,8 @@ def run_download(
         outcome["errors"].append(humanize_ytdlp_error(str(exc), url, impersonation.advice(options.other_sites)))
         return outcome
 
-    if any("account cookies are no longer valid" in message for message in outcome["warnings"]):
+    # YouTube's own warning. Instagram's has the same words, and is told with the site's name: see login_in_use.
+    if any(f"youtube {STALE_LOGIN_MARKER}" in message.lower() for message in outcome["warnings"]):
         outcome["errors"].insert(0, EXPIRED_LOGIN_MESSAGE)
     referer = owner_referer(options.extra_ytdlp)
     outcome["errors"] = [add_referer_advice(message, referer) for message in outcome["errors"]]

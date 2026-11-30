@@ -210,8 +210,9 @@ def hint_of(message: str) -> str:
         (
             "ERROR: [instagram] C1a2b3c4d5e: The webpage request was redirected to the login page. "
             f"You have exceeded the rate-limit for accessing posts anonymously. {COOKIES_ADVICE}",
-            "Instagram 需要登入",
+            "Instagram 限制了沒有登入的存取次數",
         ),
+        (f"ERROR: [instagram] C1a2b3c4d5e: This content is only available for registered users who follow this account. {COOKIES_ADVICE}", "Instagram 需要登入"),
         (f"ERROR: [twitter] 1700000000000000000: NSFW tweet requires authentication. {COOKIES_ADVICE}", "X（Twitter）需要登入"),
         ("ERROR: [generic] members: Login required to download: members only", "這個網站需要登入"),
         (
