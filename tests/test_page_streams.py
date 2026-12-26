@@ -42,6 +42,7 @@ from videocap.page_streams import (
     FRAMED_STREAM_FOUND_BUT_FAILED,
     IFRAME_SCAN,
     IFRAME_TRIES,
+    NOTHING_TO_TRY,
     OUT_OF_TIME,
     OUT_OF_TIME_AFTER,
     PACKED_SCRIPT_LIMIT,
@@ -685,9 +686,36 @@ def test_a_search_whose_every_candidate_held_nothing_leaves_the_pages_own_words_
     failure = search.failure(NO_VIDEO)
     assert failure.error == f"{NO_VIDEO}\n\n{TRIED_ALL.format(tried=tried.replace('、內嵌網頁 frame.example 腳本裡的串流（cdn.example）', ''))}"
     assert failure.tried is None and failure.verify_url == "" and failure_kind(failure.error) == UNREADABLE_LINK
-    # A page with nothing to try is told exactly what its own run said.
+    # A page that was read and gave nothing to try is told what its own run said, and what that comes to.
     search, _ = searching(monkeypatch, {PAGE: "<p>nothing</p>"})
-    assert all_failing(search) == [] and search.failure(NO_VIDEO) == Failure(NO_VIDEO)
+    assert all_failing(search) == [] and search.failure(NO_VIDEO) == Failure(f"{NO_VIDEO}\n\n{NOTHING_TO_TRY}")
+
+
+def test_a_page_whose_player_is_built_by_a_script_is_told_to_give_nothing_away_and_what_the_owner_can_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The play button, and the script that makes the player when it is clicked: no video, no iframe, no stream in the text.
+    page = '<div class="player"><div class="play"></div></div><script>document.querySelector(".play").onclick=function(){start()};</script>'
+    search, asked = searching(monkeypatch, {PAGE: page})
+    assert all_failing(search) == [] and asked == [PAGE] and search.page_read
+    error = search.failure(NO_VIDEO).error
+    assert error.startswith(NO_VIDEO) and error.endswith(NOTHING_TO_TRY) and TRIED_ALL.split("{")[0] not in error
+    # Still the failure that it was, for whatever acts on the kind of a failure.
+    assert failure_kind(error) == UNREADABLE_LINK
+    # It says what the owner can do: the browser's own tools for the address, and the Referer that a stream may want.
+    assert "Network" in NOTHING_TO_TRY and "--referer" in NOTHING_TO_TRY and "不執行網頁的腳本" in NOTHING_TO_TRY
+
+
+def test_a_page_that_could_not_be_read_is_not_said_to_hold_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Nothing is known of what is in a page that gave no text: it has only the words of its own run.
+    search, asked = searching(monkeypatch, {})
+    assert all_failing(search) == [] and asked == [PAGE] and not search.page_read
+    assert search.failure(NO_VIDEO) == Failure(NO_VIDEO)
+
+
+def test_a_page_whose_search_ran_out_of_time_is_not_said_to_hold_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    search, _ = searching(monkeypatch, {PAGE: "<p>nothing</p>"})
+    assert all_failing(search) == []
+    search.out_of_time = True
+    assert NOTHING_TO_TRY not in search.failure(NO_VIDEO).error
 
 
 def test_a_check_for_a_person_is_what_a_failed_search_is_told_as_whatever_came_after(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -963,8 +991,20 @@ def test_what_the_page_says_is_left_alone_when_it_gives_no_stream_away(new_site:
     for url in (site.write_page("nothing.html", "Nothing", "<p>no player</p>"), site.add_packed_page("packed.html", "var a=1;var b='https://x.example/a.mp4';")):
         report, outcome = inspect(url, tmp_path), download(url, tmp_path)
         for error in (report["error"], *outcome["errors"]):
-            assert error.startswith(NOTHING_IN_PAGE) and failure_kind(error) == UNREADABLE_LINK
+            assert error.startswith(NOTHING_IN_PAGE) and error.endswith(NOTHING_TO_TRY) and failure_kind(error) == UNREADABLE_LINK
         assert outcome["items"] == [] and not any("播放器腳本" in note for note in outcome["notes"])
+
+
+def test_a_player_that_a_script_builds_after_the_page_loads_is_told_as_out_of_reach_and_asks_for_nothing_else(new_site: NewSite, tmp_path: Path) -> None:
+    page_site, player_site = new_site(), new_site()
+    # What the script would make is on another site, and the page's text holds no <iframe>: only a script that makes one.
+    script = f"document.querySelector('.play').onclick=function(){{var f=document.createElement('iframe');f.src='{player_site.url('embed.html')}';document.body.appendChild(f);}};"
+    url = page_site.write_page("watch.html", "Script player", f'<div class="player"><div class="play"></div></div><script>{script}</script>')
+    report, outcome = inspect(url, tmp_path), download(url, tmp_path)
+    for error in (report["error"], outcome["errors"][0]):
+        assert error.startswith(NOTHING_IN_PAGE) and error.endswith(NOTHING_TO_TRY) and failure_kind(error) == UNREADABLE_LINK
+    assert outcome["items"] == [] and outcome["verify_url"] == "" and "verify_url" not in report
+    assert player_site.requests == []
 
 
 @needs_ffmpeg
@@ -1213,6 +1253,7 @@ def test_what_a_page_with_nothing_behind_its_iframes_is_told_says_what_was_tried
     report, outcome = inspect(url, tmp_path), download(url, tmp_path)
     for error in (report["error"], outcome["errors"][0]):
         assert error.startswith(NOTHING_IN_PAGE) and error.endswith(TRIED_ALL.format(tried=f"內嵌網頁 {EMBEDDED}")) and failure_kind(error) == UNREADABLE_LINK
+        assert NOTHING_TO_TRY not in error     # There was something to try, and it held nothing: that is what these are told.
     assert outcome["items"] == [] and outcome["verify_url"] == "" and "verify_url" not in report
 
 
