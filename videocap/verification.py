@@ -35,6 +35,9 @@ from videocap.sites import host_of, is_media_link
 # Names a browser to open instead of the ones looked for below, by the path of its program.
 BROWSER_ENV = "VIDEOCAP_BROWSER"
 PROFILE_DIR_PREFIX = "videocap-verify-"
+# By this variable Windows has what a program starts run under the same compatibility layer as the program does. Edge,
+# started under one, starts itself once more without it and ends, which would pass for a browser that was closed.
+COMPATIBILITY_ENV = "__COMPAT_LAYER"
 # A profile older than any window could be open: the app that made it was killed before it could clean up.
 STALE_PROFILE_SECONDS = 24 * 60 * 60
 # How long a window waits for the owner, how long the browser has to start, and how often the window looks at it.
@@ -346,7 +349,8 @@ def launch(browser: Browser, address: str, profile: Path, proxy: str = "") -> su
     if proxy:
         command.append(f"--proxy-server={proxy}")
     command.append(address)
-    return start_tied_process(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    environment = {name: value for name, value in os.environ.items() if name != COMPATIBILITY_ENV}
+    return start_tied_process(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def ended_soon(process: subprocess.Popen[Any], timeout: float = END_SECONDS) -> bool:

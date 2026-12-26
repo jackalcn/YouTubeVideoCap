@@ -306,6 +306,15 @@ def test_the_window_goes_the_way_the_apps_own_requests_go(tmp_path: Path, monkey
     assert not any(argument.startswith("--proxy-server") for argument in json.loads(log.read_text(encoding="utf-8")))
 
 
+def test_a_browser_is_not_started_under_the_compatibility_layer_of_the_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[dict[str, Any]] = []
+    monkeypatch.setattr(verification, "start_tied_process", lambda command, **options: started.append(options["env"]))
+    monkeypatch.setenv("__COMPAT_LAYER", "DetectorsAppHealth")
+    monkeypatch.setenv("KEPT", "as it is")
+    verification.launch(verification.Browser("Edge", Path("msedge.exe")), PAGE, tmp_path)
+    assert "__COMPAT_LAYER" not in started[0] and started[0]["KEPT"] == "as it is"
+
+
 def test_a_browser_that_cannot_tell_its_client_hints_still_gives_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_browser(tmp_path, monkeypatch, cookies=[CLEARANCE], hints=None)
     session = ended(verification.start_window(PAGE)).session
