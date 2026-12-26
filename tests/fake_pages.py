@@ -1,0 +1,159 @@
+"""A page with a player, as a browser's debugging connection tells of it. What videocap.browser_pages asks a browser is
+answered here from a list of steps: opening the page comes to the first, and each press of play to the next. Most tests
+ask it directly; those that start a browser ask tests/fake_chromium.py, which answers from the same steps.
+
+A step is a JSON object:
+  page       what the page tells of itself: see told
+  url        where the browser says the page is, when that is not what the page tells
+  inside     the same for each page it embeds from its own site or that a script wrote, which a browser counts as part
+             of the page
+  embedded   the same for each page it embeds from another site, which a browser counts as one of its own
+  aim        where play is and what is there, or null when there is nothing to press: a player that does not play,
+             unless the step says otherwise. "gone" when the page goes elsewhere just as it is asked
+  popup      true: something was opened in front of the page, which takes every press until it is closed and the page is
+             brought back
+  dialog     true: the page has a dialog open, and until that is answered nothing else is, the press that opened it too
+  lasts      seconds after which the next step comes by itself
+  replaced   true: the browser has the embedded pages anew, and knows nothing of the sessions they had
+  refuses    what a browser says of a page that it cannot open"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+
+AIM = {"x": 500, "y": 300, "playing": False, "frame": None}
+PAGE_TARGET = "page-1"
+
+
+class Silence(Exception):
+    """The browser does not answer."""
+
+
+class Refused(Exception):
+    """The browser answers with an error."""
+
+
+def video(source: str = "blob:https://player.example/1", seconds: Any = 0, size: tuple[float, float] = (800, 450), **more: Any) -> dict[str, Any]:
+    """What a page tells of a <video>. `seconds` is -1 for one that is live."""
+    return {"source": source, "seconds": seconds, "width": size[0], "height": size[1], "playing": False, "looped": False, "muted": False, **more}
+
+
+def told(address: str, *videos: dict[str, Any], asked: Any = (), size: tuple[float, float] = (1262, 748), **more: Any) -> dict[str, Any]:
+    """What a page tells of itself. `asked` is the playlists it asked for, each an address, or that with the type it was
+    answered with. With `silent`, its scripts leave it no time to answer."""
+    page = {"address": address, "title": "", "embedded": False, "embedder": "", "loaded": True, "checked": False, "width": size[0], "height": size[1]}
+    return {**page, "videos": list(videos), "asked": [[one, ""] if isinstance(one, str) else one for one in asked], **more}
+
+
+class FakePage:
+    def __init__(self, steps: list[dict[str, Any]], clock: Any = time) -> None:
+        self.steps = steps
+        self.clock = clock
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        # When each press that reached the page was made, and how many went to what was in front of it.
+        self.pressed_at: list[float] = []
+        self.lost = 0
+        self.popups: list[str] = []
+        self.in_front = True
+        self.dialog = False
+        self.told_of_dialogs = False
+        self.sessions: dict[str, str] = {}
+        self.contexts: list[dict[str, Any]] = []
+        # At none of them yet: a browser starts with an empty page.
+        self.at = -1
+
+    def go_on(self) -> None:
+        """To the next step, of which the last one has none."""
+        if self.at + 1 >= len(self.steps):
+            return
+        self.at += 1
+        self.since = self.clock.monotonic()
+        self.dialog = bool(self.step.get("dialog"))
+        if self.step.get("popup"):
+            self.popups.append(f"popup-{self.at}")
+            self.in_front = False
+        if self.step.get("replaced"):
+            self.sessions = {session: target for session, target in self.sessions.items() if target == PAGE_TARGET}
+
+    @property
+    def step(self) -> dict[str, Any]:
+        return self.steps[self.at] if self.at >= 0 else {"page": told("about:blank"), "aim": None}
+
+    def asked_for(self, method: str) -> list[dict[str, Any]]:
+        return [params for name, params in self.calls if name == method]
+
+    def frames(self, target: str) -> list[dict[str, Any]]:
+        if target == PAGE_TARGET:
+            return [self.step["page"], *self.step.get("inside", [])]
+        return [page for page in self.step.get("embedded", []) if page["address"] == target]
+
+    def answer(self, method: str, params: dict[str, Any], session: str = "") -> dict[str, Any]:
+        if "lasts" in self.step and self.clock.monotonic() - self.since >= self.step["lasts"]:
+            self.go_on()
+        self.calls.append((method, params))
+        target = ""
+        if session:
+            target = self.sessions.get(session, "")
+            if not target or not self.frames(target):
+                raise Refused("Session with given id not found.")
+            if method == "Page.handleJavaScriptDialog":
+                if not self.dialog or not self.told_of_dialogs:
+                    raise Refused("No dialog is showing")
+                self.dialog = False
+                return {}
+            # A page is opened by the browser itself, whatever the one there has to do.
+            if (self.frames(target)[0].get("silent") and method != "Page.navigate") or (self.dialog and target == PAGE_TARGET):
+                raise Silence
+        if method == "Target.getTargets":
+            here = {"targetId": PAGE_TARGET, "type": "page", "url": self.step.get("url", self.step["page"]["address"])}
+            kinds = {**{name: "page" for name in self.popups}, **{page["address"]: "iframe" for page in self.step.get("embedded", [])}}
+            return {"targetInfos": [{"targetId": "worker-1", "type": "worker"}, here, *({"targetId": name, "type": kind} for name, kind in kinds.items())]}
+        if method == "Target.attachToTarget":
+            session = f"session-{len(self.calls)}"
+            self.sessions[session] = params["targetId"]
+            return {"sessionId": session}
+        if method == "Target.closeTarget":
+            self.popups.remove(params["targetId"])
+            return {"success": True}
+        if method == "Page.bringToFront":
+            self.in_front = not self.popups
+            return {}
+        if method == "Page.navigate":
+            self.go_on()
+            return {"frameId": "0", **({"errorText": self.step["refuses"]} if self.step.get("refuses") else {})}
+        if method == "Page.getFrameTree":
+            first, *others = [{"frame": {"id": str(index)}} for index, _ in enumerate(self.frames(target))]
+            return {"frameTree": {**first, "childFrames": others} if others else first}
+        if method == "Page.createIsolatedWorld":
+            self.contexts.append(self.frames(target)[int(params["frameId"])])
+            return {"executionContextId": len(self.contexts)}
+        if method == "Runtime.evaluate":
+            looks = params["expression"].startswith("/* look */")
+            value = self.contexts[params["contextId"] - 1] if looks else self.step.get("aim", AIM)
+            if value == "gone":
+                raise Refused("Cannot find context with specified id")
+            return {"result": {"type": "string", "value": json.dumps(value)}}
+        if method == "Input.dispatchMouseEvent":
+            aim = self.step.get("aim", AIM)
+            # One click of the left button, where play is: to a page nothing else is a press.
+            if params == {"type": "mouseReleased", "x": aim["x"], "y": aim["y"], "button": "left", "clickCount": 1}:
+                self.press()
+                if self.dialog:
+                    raise Silence
+            return {}
+        if method == "Page.enable":
+            self.told_of_dialogs = True
+            return {}
+        if method in ("Browser.setDownloadBehavior", "Storage.setCookies"):
+            return {}
+        raise Refused(f"'{method}' wasn't found")
+
+    def press(self) -> None:
+        if self.in_front:
+            self.pressed_at.append(self.clock.monotonic())
+            self.go_on()
+        else:
+            self.lost += 1

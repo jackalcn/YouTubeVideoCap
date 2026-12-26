@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -104,6 +105,10 @@ class VerificationUnavailable(Exception):
 
 class DevToolsError(Exception):
     """The browser answered a command with an error, or not at all."""
+
+
+class NoAnswer(DevToolsError):
+    """The browser did not answer a command in the time it had."""
 
 
 @dataclass(frozen=True)
@@ -267,21 +272,22 @@ class DevTools:
         self._socket = connect(url, proxy=None, max_size=None, open_timeout=timeout)
         self._last = 0
 
-    def call(self, method: str, params: Optional[dict[str, Any]] = None, session: str = "") -> dict[str, Any]:
+    def call(self, method: str, params: Optional[dict[str, Any]] = None, session: str = "", timeout: Optional[float] = None) -> dict[str, Any]:
+        """`timeout` is for a command that may take longer than the others, such as opening a page."""
         self._last += 1
         message: dict[str, Any] = {"id": self._last, "method": method, "params": params or {}}
         if session:
             message["sessionId"] = session
         self._socket.send(json.dumps(message))
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise DevToolsError(f"{method}: no answer")
+                raise NoAnswer(f"{method}: no answer")
             try:
                 reply = json.loads(self._socket.recv(timeout=remaining))
             except TimeoutError:
-                raise DevToolsError(f"{method}: no answer") from None
+                raise NoAnswer(f"{method}: no answer") from None
             # What else the browser says, such as events, is not what was asked for.
             if reply.get("id") != self._last:
                 continue
@@ -333,7 +339,8 @@ def remove_stale_profiles() -> None:
             continue
 
 
-def launch(browser: Browser, address: str, profile: Path, proxy: str = "") -> subprocess.Popen[Any]:
+def launch(browser: Browser, address: str, profile: Path, proxy: str = "", extra: Sequence[str] = ()) -> subprocess.Popen[Any]:
+    """Starts the browser at this address. `extra` is what else it is told on its command line, over what is here."""
     command = [
         str(browser.path),
         f"--user-data-dir={profile}",
@@ -345,6 +352,7 @@ def launch(browser: Browser, address: str, profile: Path, proxy: str = "") -> su
         "--password-store=basic",
         "--use-mock-keychain",
         "--window-size=1000,800",
+        *extra,
     ]
     if proxy:
         command.append(f"--proxy-server={proxy}")
@@ -376,6 +384,26 @@ def read_endpoint(profile: Path, process: subprocess.Popen[Any], timeout: float 
             return f"ws://127.0.0.1:{lines[0].strip()}{lines[1].strip()}"
         time.sleep(0.1)
     raise DevToolsError("the browser did not open its debugging connection")
+
+
+def close_browser(process: Optional[subprocess.Popen[Any]], devtools: Optional[DevTools], profile: Path) -> None:
+    """Closes a browser that launch started, as far as it got, and removes its profile."""
+    if devtools is not None:
+        try:
+            devtools.call("Browser.close")
+        except Exception:
+            pass
+        devtools.close()
+    if process is not None:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            end_process_tree(process)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    remove_when_released(profile, timeout=5.0)
 
 
 def client_hints(devtools: DevTools) -> tuple[tuple[str, str], ...]:
@@ -514,7 +542,7 @@ class VerificationWindow:
             else:
                 self._set(FAILED, f"瀏覽器視窗沒有順利開啟：{error}")
         finally:
-            self._close(process, devtools, profile)
+            close_browser(process, devtools, profile)
 
     def _watch(self, process: subprocess.Popen[Any], devtools: DevTools) -> None:
         settle_until: Optional[float] = None
@@ -557,24 +585,6 @@ class VerificationWindow:
         titles = [str(target.get("title") or "") for target in targets if target.get("type") == "page"]
         with self._lock:
             self._title = titles[0] if titles else ""
-
-    def _close(self, process: Optional[subprocess.Popen[Any]], devtools: Optional[DevTools], profile: Path) -> None:
-        if devtools is not None:
-            try:
-                devtools.call("Browser.close")
-            except Exception:
-                pass
-            devtools.close()
-        if process is not None:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                end_process_tree(process)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-        remove_when_released(profile, timeout=5.0)
 
 
 _current_lock = threading.Lock()

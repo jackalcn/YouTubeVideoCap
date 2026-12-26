@@ -1,0 +1,751 @@
+"""Pages whose player exists only once a browser has run them.
+
+Nothing in the text of such a page says where its video is. A script puts the player together after the page has
+loaded, often only when its play button is pressed, so no reading of the text finds it (see videocap.page_streams).
+What finds it is what a visitor does: open the page in a browser, press play, and let the player ask for its video.
+
+The browser is the one that videocap.verification opens for a site's check, in a profile of its own that is new each
+time and removed after, but without a window. Every so often it is asked, over the same debugging connection, what is in
+the page at that moment and in every page that it embeds: each video, how long it is and where it comes from, and the
+playlists that were asked for. leads() then says what of all that is worth trying, the likeliest first, among the
+advertisements and previews that such pages are full of.
+
+A press of play is often taken by an advertisement first, which opens in a tab of its own and leaves the player as it
+was. So such tabs are closed, and play is pressed again while nothing plays, a few times at most.
+
+A site's check for a person is not passed here, nor pressed at: a page that shows one ends the look, and its owner can
+pass it in a window (see videocap.verification). Nothing that a page has the browser download is kept.
+
+Run by itself, as python -m videocap.browser_pages ADDRESS, it says what a look at that page shows."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urldefrag, urlsplit
+
+from videocap.sites import host_of, link_kind
+from videocap.tooling import format_duration
+from videocap.verification import (
+    NO_BROWSER_MESSAGE,
+    PROFILE_DIR_PREFIX,
+    Browser,
+    DevTools,
+    DevToolsError,
+    NoAnswer,
+    SiteCookie,
+    VerifiedSession,
+    browser_proxy,
+    close_browser,
+    find_browser,
+    launch,
+    read_endpoint,
+    remove_stale_profiles,
+)
+
+
+# How long one look may take, how often the browser is asked what is there, and how long it has to answer.
+LOOK_SECONDS = 40.0
+POLL_SECONDS = 0.5
+ANSWER_SECONDS = 4.0
+# The same for a page that is embedded, and for a press. What is not busy answers at once; an embedded page that does
+# not is let be for a while, since a few advertisements whose scripts never end would take up all the time there is.
+BRIEF_ANSWER_SECONDS = 1.0
+BUSY_SECONDS = 6.0
+# How long a page's server has to begin its answer, and how long the page may load before it is taken as it is: what
+# holds one up is most often the server of an advertisement.
+OPEN_SECONDS = 20.0
+LOAD_SECONDS = 8.0
+# How long after the page has loaded play is pressed, and then after each press that started nothing; and how often.
+PRESS_AFTER_SECONDS = 1.0
+PRESS_AGAIN_SECONDS = 2.5
+PRESS_LIMIT = 6
+# Once the page's video shows, what follows it is waited for: a stream's own playlist comes before those of its qualities.
+SETTLE_SECONDS = 2.0
+# When this many looks in a row showed nothing new, and found nothing to press, nothing more is waited for. They are
+# counted, and not timed, since a machine that is busy with something else takes longer over each.
+QUIET_LIMIT = 16
+# How often a page that a press led away to another site is gone back to.
+RETURN_LIMIT = 2
+# How many pages are asked at a time.
+DOCUMENT_LIMIT = 40
+# A video this long is no advertisement and no preview. A shorter one may be what the page is for, and is tried last.
+LONG_SECONDS = 60.0
+# The room that a page gives its own player, and seldom an advertisement: those are 300 pixels wide, or low.
+PLAYER_WIDTH, PLAYER_HEIGHT = 400, 220
+LEAD_LIMIT = 3
+
+EMPTY_PAGE = "about:blank"
+# On the browser's command line, over what launch tells it. A page that asks for the camera, or to send notifications,
+# is refused without a word, and what is played is not heard.
+HIDDEN_ARGUMENTS = (
+    "--headless=new",
+    "--window-size=1280,900",
+    "--mute-audio",
+    "--deny-permission-prompts",
+    "--autoplay-policy=no-user-gesture-required",
+    "--disable-background-networking",
+    "--disable-component-update",
+)
+# What a browser calls itself when it runs without a window, and with one.
+HIDDEN_NAME, WINDOW_NAME = "HeadlessChrome/", "Chrome/"
+
+# A stream's playlist by its address, whose own name may be hidden in a query, or by the type it was answered with, which
+# is all that tells one that a site gave another name. What is served from under a playlist's name is no playlist.
+PLAYLIST_PATH_RE = re.compile(r"\.(?:m3u8|mpd)$", re.I)
+PLAYLIST_ANYWHERE_RE = re.compile(r"\.(?:m3u8|mpd)(?![a-z0-9])", re.I)
+SEGMENT_PATH_RE = re.compile(r"\.(?:ts|m4s|mp4|m4a|aac|vtt|key|jpe?g|png|webp|gif)$", re.I)
+PLAYLIST_TYPE_RE = re.compile(r"mpegurl|dash\+xml", re.I)
+
+# Asked in a world of its own beside the page's scripts, which shares the page with them and none of what they changed.
+# The first words tell the scripts apart to whoever reads the connection, as tests/fake_pages.py does.
+VIDEOS_SCRIPT = r"""
+  const videos = [];
+  const search = root => {
+    for (const element of root.querySelectorAll("*")) {
+      if (element.localName === "video") videos.push(element);
+      if (element.shadowRoot) search(element.shadowRoot);
+    }
+  };
+  search(document);
+"""
+LOOK_SCRIPT = "/* look */ (() => {" + VIDEOS_SCRIPT + r"""
+  const address = text => /^(?:https?|blob):/i.test(text) && text.length < 8192 ? text : "";
+  // Only the first 250 requests are remembered otherwise, which a page full of advertisements soon comes to.
+  performance.setResourceTimingBufferSize(5000);
+  const asked = performance.getEntriesByType("resource").map(entry => [address(entry.name), entry.contentType || ""]);
+  return JSON.stringify({
+    address: location.href,
+    title: document.title.slice(0, 300),
+    embedded: window !== top,
+    embedder: window === top ? "" : address(document.referrer),
+    loaded: document.readyState !== "loading",
+    width: innerWidth,
+    height: innerHeight,
+    checked: [...document.scripts].some(script => !script.src && script.text.includes("_cf_chl_opt")),
+    videos: videos.slice(0, 40).map(video => {
+      const box = video.getBoundingClientRect();
+      return {
+        source: address(video.currentSrc || video.src),
+        seconds: video.duration === Infinity ? -1 : video.duration || 0,
+        width: box.width,
+        height: box.height,
+        playing: !video.paused && !video.ended,
+        looped: video.loop,
+        muted: video.muted,
+      };
+    }),
+    asked: asked.filter(([name, type]) => name && /m3u8|\.mpd|mpegurl|dash\+xml/i.test(name + " " + type)).slice(0, 60),
+  });
+})()"""
+# Where to press: the play button of the biggest player there is, or else the middle of that player. The button is one
+# that says so in its name or its label, in the middle of a box with the size and the shape of a player: the page's
+# other videos have play buttons too, on smaller pictures. Told with it is whether a video plays there already, or how
+# big the embedded page there is, which only the browser can look into.
+AIM_SCRIPT = "/* aim */ (() => {" + VIDEOS_SCRIPT + r"""
+  const boxOf = element => {
+    const box = element.getBoundingClientRect(), style = getComputedStyle(element);
+    return box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none" ? box : null;
+  };
+  const isStage = box => Boolean(box) && box.width >= 300 && box.height >= 168 && box.height <= innerHeight * 1.2
+    && box.width / box.height > 0.5 && box.width / box.height < 3.2;
+  const middle = box => [box.x + box.width / 2, box.y + box.height / 2];
+  const saysPlay = element => /\bplay(?:back)?\b|播放|再生/i.test(
+    [element.id, element.getAttribute("class"), element.getAttribute("aria-label"), element.getAttribute("title")]
+      .join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " "));
+  let best = null;
+  const offer = (element, stage, worth) => {
+    const box = boxOf(stage);
+    if (isStage(box) && (!best || box.width * box.height * worth > best.score)) best = {element, stage, score: box.width * box.height * worth};
+  };
+  const buttons = "button,[class*=play i],[id*=play i],[aria-label*=play i],[title*=play i],[aria-label*='播放'],[title*='播放'],[aria-label*='再生']";
+  for (const element of document.querySelectorAll(buttons)) {
+    const box = boxOf(element);
+    if (!box || !saysPlay(element)) continue;
+    let stage = element;
+    while (stage && !isStage(boxOf(stage))) stage = stage.parentElement;
+    if (!stage) continue;
+    const [x, y] = middle(box), [stageX, stageY] = middle(boxOf(stage)), room = boxOf(stage);
+    if (Math.abs(x - stageX) < room.width / 4 && Math.abs(y - stageY) < room.height / 4) offer(element, stage, 1.2);
+  }
+  for (const element of document.querySelectorAll("video,iframe,object,embed"))
+    if (!(element.localName === "video" && element.loop && element.muted)) offer(element, element, 1.1);
+  for (const element of document.querySelectorAll("[class*=player i],[id*=player i],[class*=video i],[id*=video i],[class*=embed i],[id*=embed i]"))
+    offer(element, element, 0.5);
+  if (!best) return "null";
+  best.stage.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
+  const [x, y] = middle(best.element.getBoundingClientRect());
+  const isThere = element => {
+    const box = element.getBoundingClientRect();
+    return box.left <= x && x <= box.right && box.top <= y && y <= box.bottom;
+  };
+  const playing = videos.some(video => !video.paused && !video.ended && !(video.loop && video.muted) && isThere(video));
+  const frame = [...document.querySelectorAll("iframe")].find(isThere);
+  return JSON.stringify({x, y, playing, frame: frame ? [frame.clientWidth, frame.clientHeight] : null});
+})()"""
+
+
+@dataclass(frozen=True)
+class Video:
+    """A <video> in a page. `source` begins with blob: when a script feeds it a stream. `seconds` is 0 while nothing is
+    known of its length, and endless for one that is live."""
+
+    source: str
+    seconds: float = 0.0
+    width: float = 0.0
+    height: float = 0.0
+    playing: bool = False
+    looped: bool = False
+    muted: bool = False
+
+
+@dataclass(frozen=True)
+class Document:
+    """A page that the browser had open, or one that it embedded. `embedder` is the page around it, as far as the
+    browser told it: often no more than that page's site. `playlists` are in the order they were asked for."""
+
+    address: str
+    title: str = ""
+    embedded: bool = False
+    embedder: str = ""
+    loaded: bool = True
+    width: float = 0.0
+    height: float = 0.0
+    # Whether it is a site's check for a person in place of the page.
+    checked: bool = False
+    videos: tuple[Video, ...] = ()
+    playlists: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Lead:
+    """Something that a look showed to be worth trying: the address of a stream or a file that a player asked for, or,
+    with `is_page`, of an embedded page that holds a player, to be read as any page. `document` is the page that a
+    browser names as the Referer of a request for it. `seconds` is how long the video is, 0 when that is not known.
+    `certain` says that it is as long and as big as the video that a page is for, so nothing better is waited for, and
+    not that it is a page of a site that yt-dlp does not know, whose stream may show yet."""
+
+    address: str
+    document: str
+    is_page: bool = False
+    seconds: float = 0.0
+    certain: bool = False
+
+
+def is_web_address(address: str) -> bool:
+    try:
+        parts = urlsplit(address)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+def same_site(one: str, other: str) -> bool:
+    """Whether two addresses are of one site, as those of www. and play. under one name are. It goes by how the names
+    look: what a site is named ends in two parts, or in three under a country's own .com.tw or .co.uk."""
+
+    def name(address: str) -> list[str]:
+        parts = host_of(address).split(".")
+        return parts[-3:] if len(parts[-1]) == 2 and len(parts[-2:][0]) <= 3 else parts[-2:]
+
+    return name(one) == name(other)
+
+
+def is_playlist(address: str, content_type: str = "") -> bool:
+    if not is_web_address(address):
+        return False
+    path = urlsplit(address).path
+    if PLAYLIST_TYPE_RE.search(content_type) or PLAYLIST_PATH_RE.search(path):
+        return True
+    return bool(PLAYLIST_ANYWHERE_RE.search(address)) and not SEGMENT_PATH_RE.search(path)
+
+
+# What a page is made of
+
+
+def number(value: Any) -> float:
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else 0.0
+
+
+def read_document(told: Any, around: str = "") -> Optional[Document]:
+    """What LOOK_SCRIPT told of one page. An embedded page without an address of its own, which a script wrote, counts
+    as part of the one `around` it, whose address its requests name. None for a page that is neither, as an empty one."""
+    if not isinstance(told, dict):
+        return None
+    address = str(told.get("address") or "")
+    written = not is_web_address(address)
+    if written and not around:
+        return None
+    videos = tuple(
+        Video(
+            str(video.get("source") or ""),
+            math.inf if number(video.get("seconds")) < 0 else number(video.get("seconds")),
+            number(video.get("width")),
+            number(video.get("height")),
+            *(bool(video.get(name)) for name in ("playing", "looped", "muted")),
+        )
+        for video in told.get("videos") or []
+    )
+    playlists = tuple(dict.fromkeys(name for name, kind in told.get("asked") or [] if is_playlist(name, kind)))
+    width, height = number(told.get("width")), number(told.get("height"))
+    if written:
+        return Document(around, width=width, height=height, videos=videos, playlists=playlists)
+    return Document(
+        urldefrag(address).url,
+        str(told.get("title") or ""),
+        bool(told.get("embedded")),
+        str(told.get("embedder") or ""),
+        bool(told.get("loaded")),
+        width,
+        height,
+        bool(told.get("checked")),
+        videos,
+        playlists,
+    )
+
+
+def joined(before: Document, now: Document) -> Document:
+    """One page as two looks at it show it. What was there before is kept, since an advertisement's video gives its
+    place to the page's own; of a video that was there both times, the length once known is, and its biggest size. One
+    that had no source yet is not kept: it is the same one that has a source now, or it came to nothing."""
+    videos = {video.source: video for video in before.videos if video.source}
+    for video in now.videos:
+        known = videos.get(video.source, video)
+        # Longer is truer: a length is unknown at first, and that of a stream may grow as its playlist is read.
+        seconds, width, height = (max(getattr(known, name), getattr(video, name)) for name in ("seconds", "width", "height"))
+        videos[video.source] = replace(video, seconds=seconds, width=width, height=height, playing=known.playing or video.playing)
+    return replace(
+        now,
+        title=now.title or before.title,
+        embedded=before.embedded or now.embedded,
+        embedder=now.embedder or before.embedder,
+        width=max(before.width, now.width),
+        height=max(before.height, now.height),
+        checked=before.checked or now.checked,
+        videos=tuple(videos.values()),
+        playlists=tuple(dict.fromkeys([*before.playlists, *now.playlists])),
+    )
+
+
+class Sight:
+    """What one look at a page showed, gathered over the whole of it."""
+
+    def __init__(self) -> None:
+        self.documents: dict[str, Document] = {}
+        self.presses = 0
+
+    def add(self, document: Document) -> None:
+        before = self.documents.get(document.address)
+        self.documents[document.address] = joined(before, document) if before else document
+
+    def leads(self) -> list[Lead]:
+        return leads(self.documents.values())
+
+    def size(self) -> int:
+        """How much there is of it, which grows with whatever is new."""
+        return self.presses + sum(1 + document.loaded + len(document.videos) + len(document.playlists) for document in self.documents.values())
+
+    def check(self) -> str:
+        """The address of the page, or of the player it embeds, that asked for a person in its own place, or ""."""
+        return next((document.address for document in self.documents.values() if document.checked and not is_small(document)), "")
+
+
+# What of it is worth trying
+
+
+def is_small(shown: Video | Document) -> bool:
+    """Whether it has less room than a page gives its own player. Of what has no size, nothing is known."""
+    return 0 < shown.width < PLAYER_WIDTH or 0 < shown.height < PLAYER_HEIGHT
+
+
+def is_long(video: Video) -> bool:
+    return LONG_SECONDS <= video.seconds < math.inf
+
+
+def in_passing(video: Video) -> bool:
+    """Whether a video is only there beside what the page is for: a preview or a moving background, short and played
+    over and over without a sound; or an advertisement, short or live, in less room than a player has."""
+    if not video.seconds or is_long(video):
+        return False
+    return is_small(video) or (video.looped and video.muted and video.seconds < LONG_SECONDS)
+
+
+LONG, UNKNOWN, DOUBTFUL, SHORT = range(4)
+
+
+def rank_of(video: Video) -> int:
+    """A long video first, then one whose length is not known. Then a live one, or one in little room, which are more
+    often advertisements than what a page is for; and a short one last."""
+    if is_long(video):
+        return DOUBTFUL if is_small(video) else LONG
+    return UNKNOWN if not video.seconds else DOUBTFUL if video.seconds == math.inf else SHORT
+
+
+# Of two that are as likely, which comes first.
+KNOWN_PAGE, STREAM, FILE, PAGE = range(4)
+
+
+def leads(documents: Iterable[Document]) -> list[Lead]:
+    """What is worth trying of the pages that a look showed, the likeliest first, and no more than LEAD_LIMIT.
+
+    The longest video comes first, by its stream or its file: that is what its player really asked for. The page that
+    holds it comes after, unless yt-dlp has an extractor written for that page's site, which knows more than a playlist
+    tells. A playlist that a page asked for after its first is most often that of one quality of the same stream, and
+    comes last of all."""
+    ranked: list[tuple[tuple[bool, int, int, float], Lead]] = []
+
+    def offer(address: str, document: Document, main: Optional[Video], rank: int, order: int, later: bool = False) -> None:
+        seconds, is_page = main.seconds if main else 0.0, order in (KNOWN_PAGE, PAGE)
+        lead = Lead(address, document.embedder if is_page else document.address, is_page, seconds, rank == LONG and order != PAGE)
+        ranked.append(((later, rank, order, -seconds), lead))
+
+    for document in documents:
+        players = sorted((video for video in document.videos if not in_passing(video)), key=lambda video: (rank_of(video), -video.seconds))
+        if document.embedded and is_small(document) and document.videos and not players:
+            # An advertisement's own page, and so its stream too.
+            continue
+        main = players[0] if players else None
+        rank = rank_of(main) if main else UNKNOWN
+        if document.embedded and is_small(document):
+            rank = max(rank, DOUBTFUL)
+        # A video whose source is a playlist names the stream's own; one that a script feeds has none to name.
+        streams = dict.fromkeys([*(video.source for video in players if is_playlist(video.source)), *document.playlists])
+        for index, address in enumerate(streams):
+            # What is short beside a stream may be an advertisement that plays before it, and says nothing of its length.
+            offer(address, document, main, UNKNOWN if rank == SHORT else rank, STREAM, later=index > 0)
+        for video in players:
+            if is_web_address(video.source) and video.source not in streams:
+                offer(video.source, document, video, rank_of(video), FILE)
+        known = document.width >= PLAYER_WIDTH / 2 and link_kind(document.address) in ("known", "youtube")
+        if document.embedded and (known or streams or players):
+            offer(document.address, document, main, rank, KNOWN_PAGE if known else PAGE)
+    found: dict[str, Lead] = {}
+    for _, lead in sorted(ranked, key=lambda pair: pair[0]):
+        found.setdefault(lead.address, lead)
+    return list(found.values())[:LEAD_LIMIT]
+
+
+# The browser
+
+
+class OpenPage:
+    """The one page that a hidden browser is used for, asked over the browser's debugging connection."""
+
+    def __init__(self, devtools: DevTools) -> None:
+        self.devtools = devtools
+        pages = [str(info["targetId"]) for info in self.targets() if info.get("type") == "page"]
+        # A browser that is asked before it has opened its own page is told to open one.
+        self.target = pages[0] if pages else str(devtools.call("Target.createTarget", {"url": EMPTY_PAGE})["targetId"])
+        # The debugging session of each page that was asked something, by the browser's name for the page.
+        self.sessions: dict[str, str] = {}
+        # Until when each embedded page that did not answer is let be.
+        self.busy: dict[str, float] = {}
+        # A page may start a download by itself, and so may the advertisement that takes a press of play.
+        devtools.call("Browser.setDownloadBehavior", {"behavior": "deny"})
+        # The browser takes an answer to a page's dialog only from who asked to be told of what goes on in the page.
+        devtools.call("Page.enable", {}, self.session(self.target))
+
+    def targets(self) -> list[dict[str, Any]]:
+        return list(self.devtools.call("Target.getTargets").get("targetInfos", []))
+
+    def address(self) -> str:
+        """Where the page is. The browser itself says so, and so of a page too that it could not open, or whose scripts
+        leave it no time to answer."""
+        return next((str(info.get("url") or "") for info in self.targets() if info.get("targetId") == self.target), "")
+
+    def session(self, target: str) -> str:
+        if target not in self.sessions:
+            self.sessions[target] = str(self.devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"])
+        return self.sessions[target]
+
+    def open(self, url: str, passed: Optional[VerifiedSession] = None) -> None:
+        if passed:
+            self.devtools.call("Storage.setCookies", {"cookies": [cookie_told_to_a_browser(cookie) for cookie in passed.live_cookies()]})
+        answer = self.devtools.call("Page.navigate", {"url": url}, self.session(self.target), OPEN_SECONDS)
+        if answer.get("errorText"):
+            raise DevToolsError(f"the page did not open: {answer['errorText']}")
+
+    def answer_dialog(self) -> None:
+        """Says yes to a dialog of the page, if it has one open, which holds the page until somebody does: to having read
+        it, to being of age, to leaving."""
+        with contextlib.suppress(DevToolsError):
+            self.devtools.call("Page.handleJavaScriptDialog", {"accept": True}, self.session(self.target))
+
+    def close_others(self) -> bool:
+        """Closes what a press opened beside the page, and brings the page back: one behind another is not pressed."""
+        others = [str(info["targetId"]) for info in self.targets() if info.get("type") == "page" and info.get("targetId") != self.target]
+        for target in others:
+            with contextlib.suppress(DevToolsError):
+                self.devtools.call("Target.closeTarget", {"targetId": target})
+        if others:
+            self.devtools.call("Page.bringToFront", {}, self.session(self.target))
+        return bool(others)
+
+    def ask(self, target: str, script: str) -> Iterator[Any]:
+        """What the script tells in each page of this target, the target's own page first. An embedded page of another
+        site is a target of its own to the browser, and one of the same site is not."""
+        session, limit = self.session(target), ANSWER_SECONDS if target == self.target else BRIEF_ANSWER_SECONDS
+        waiting = [self.devtools.call("Page.getFrameTree", {}, session, limit)["frameTree"]]
+        while waiting:
+            tree = waiting.pop(0)
+            waiting += tree.get("childFrames") or []
+            world = self.devtools.call("Page.createIsolatedWorld", {"frameId": tree["frame"]["id"], "worldName": "videocap"}, session, limit)
+            asked = {"expression": script, "contextId": world["executionContextId"], "returnByValue": True}
+            answer = self.devtools.call("Runtime.evaluate", asked, session, limit)
+            yield json.loads(answer["result"].get("value") or "null")
+
+    def documents(self, until: float = math.inf) -> list[Document]:
+        """The page as it is now, and then what it embeds. Empty when the page itself could not be asked, as between
+        two pages. An embedded page that goes away while it is asked, or whose scripts leave it no time to answer, is
+        passed over, and so are those that `until` leaves no time for."""
+        targets = [self.target, *(str(info["targetId"]) for info in self.targets() if info.get("type") == "iframe")]
+        found: list[Document] = []
+        for target in targets:
+            if not self.busy.get(target, 0.0) <= time.monotonic() < until:
+                continue
+            around = ""
+            try:
+                for told in self.ask(target, LOOK_SCRIPT):
+                    document = read_document(told, around)
+                    if document:
+                        around = around or document.address
+                        found.append(document)
+                    if len(found) >= DOCUMENT_LIMIT:
+                        return found
+            except NoAnswer:
+                if target != self.target:
+                    self.busy[target] = time.monotonic() + BUSY_SECONDS
+            except (DevToolsError, KeyError, TypeError, ValueError):
+                # It went elsewhere just then. The browser may take it for another page now, to be attached to anew; not
+                # so the page itself, whose session is also the one that answers its dialogs.
+                if target != self.target:
+                    self.sessions.pop(target, None)
+            if not found:
+                return []
+        return found
+
+    def press_play(self, embedded: Iterable[Document]) -> bool:
+        """Presses where the page has its play button, with the mouse and not by a script, which a browser would not
+        take for a visitor's press. Returns whether it did: there may be nothing to press, and where a video plays
+        already, in the page itself or in one that is `embedded` in it, another press would only stop it. It is a press
+        too when the page does not say that it had it, as one that opens a dialog does not, or has much to do then."""
+        aim = next(self.ask(self.target, AIM_SCRIPT), None)
+        if not aim or aim["playing"] or (aim["frame"] and plays_in_a_frame(embedded, *aim["frame"])):
+            return False
+        for kind, held in (("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")):
+            event = {"type": kind, "x": aim["x"], "y": aim["y"], "button": held, "clickCount": int(held != "none")}
+            with contextlib.suppress(NoAnswer):
+                self.devtools.call("Input.dispatchMouseEvent", event, self.session(self.target), BRIEF_ANSWER_SECONDS)
+        return True
+
+
+def plays_in_a_frame(embedded: Iterable[Document], width: float, height: float) -> bool:
+    """Whether a video plays in the embedded page that is this big. The size is what tells which one it is to the page
+    around it: its address may be another by now than the one it was embedded by."""
+    return any(
+        abs(document.width - width) < 2 and abs(document.height - height) < 2
+        and any(video.playing and not (video.looped and video.muted) for video in document.videos)
+        for document in embedded
+    )
+
+
+def cookie_told_to_a_browser(cookie: SiteCookie) -> dict[str, Any]:
+    """A cookie as the browser is given it. One for its own host alone is given by an address and no domain, which would
+    make it one for the subdomains too."""
+    told: dict[str, Any] = {"name": cookie.name, "value": cookie.value, "path": cookie.path or "/", "secure": cookie.secure, "httpOnly": cookie.http_only}
+    if cookie.expires is not None:
+        told["expires"] = cookie.expires
+    if cookie.domain.startswith("."):
+        told["domain"] = cookie.domain
+    else:
+        told["url"] = f"{'https' if cookie.secure else 'http'}://{cookie.domain}{told['path']}"
+    return told
+
+
+@contextlib.contextmanager
+def hidden_browser(browser: Browser, agent: str = "", proxy: str = "") -> Iterator[tuple[subprocess.Popen[Any], DevTools]]:
+    """The browser without a window, at an empty page of a new profile, for as long as the block runs."""
+    profile = Path(tempfile.mkdtemp(prefix=PROFILE_DIR_PREFIX))
+    process: Optional[subprocess.Popen[Any]] = None
+    devtools: Optional[DevTools] = None
+    try:
+        process = launch(browser, EMPTY_PAGE, profile, browser_proxy(proxy), [*HIDDEN_ARGUMENTS, *([f"--user-agent={agent}"] if agent else [])])
+        devtools = DevTools(read_endpoint(profile, process), ANSWER_SECONDS)
+        yield process, devtools
+    finally:
+        close_browser(process, devtools, profile)
+
+
+_agents: dict[tuple[str, float], str] = {}
+# One look at a time: each has a browser of its own, and two players at once are more than some machines can show.
+_looking = threading.Lock()
+
+
+def window_agent(browser: Browser) -> str:
+    """The User-Agent that this browser sends when it has a window. Without one it names itself otherwise, and only its
+    command line changes that for all it asks for, those of embedded pages included. So it is asked once how it names
+    itself, and again after it was updated."""
+    try:
+        key = (str(browser.path), browser.path.stat().st_mtime)
+    except OSError:
+        key = (str(browser.path), 0.0)
+    if key not in _agents:
+        with hidden_browser(browser) as (_, devtools):
+            _agents[key] = str(devtools.call("Browser.getVersion").get("userAgent", "")).replace(HIDDEN_NAME, WINDOW_NAME)
+    return _agents[key]
+
+
+def may_be_looked_at(url: str) -> bool:
+    """Not YouTube, which the app has other ways with, nor a service whose every video is encrypted. Asking this also
+    has yt-dlp's list of sites loaded, which takes a moment, before a browser opens and its time runs."""
+    return link_kind(url) not in ("youtube", "protected")
+
+
+def never() -> bool:
+    return False
+
+
+def look(url: str, browser: Browser, passed: Optional[VerifiedSession] = None, proxy: str = "", should_stop: Callable[[], bool] = never) -> Sight:
+    """Opens the page in the browser, presses play, and returns what showed: once the page's own video did, or when the
+    time is up, the job was stopped, or the page turned out to be a site's check for a person. `passed` is what a
+    browser was given by a site whose check its owner passed, which this one then has too.
+
+    Raises DevToolsError when the browser does not start or goes away, and when it cannot open the page, and ValueError
+    for an address that is not to be opened: see may_be_looked_at."""
+    from websockets.exceptions import WebSocketException
+
+    if not is_web_address(url) or not may_be_looked_at(url):
+        raise ValueError("not a page to look at in a browser")
+    sight = Sight()
+    while not _looking.acquire(timeout=POLL_SECONDS):
+        if should_stop():
+            return sight
+    try:
+        remove_stale_profiles()
+        if should_stop():
+            return sight
+        with hidden_browser(browser, passed.user_agent if passed and passed.user_agent else window_agent(browser), proxy) as (process, devtools):
+            page = OpenPage(devtools)
+            page.open(url, passed)
+            watch(page, sight, process, should_stop)
+    except (WebSocketException, OSError) as error:
+        raise DevToolsError(f"the browser went away, or never came: {error}") from error
+    finally:
+        _looking.release()
+    return sight
+
+
+def watch(page: OpenPage, sight: Sight, process: subprocess.Popen[Any], should_stop: Callable[[], bool]) -> None:
+    """Looks at the page again and again, and presses play when that is called for, until there is nothing to wait for."""
+    opened = time.monotonic()
+    ends = opened + LOOK_SECONDS
+    home = ""
+    returns = size = quiet = 0
+    press_at = certain_since = math.inf
+    while time.monotonic() < ends and not should_stop():
+        if process.poll() is not None:
+            raise DevToolsError("the browser went away")
+        page.answer_dialog()
+        # What a page that was closed had embedded is still listed for a moment, and is no part of this one.
+        documents = [] if page.close_others() else page.documents(ends)
+        address = page.address()
+        if documents and not same_site(documents[0].address, address):
+            # The page is between two others, and what was asked is the one that it leaves.
+            documents = []
+        if not sight.presses:
+            # Wherever the page goes by itself is the page that was asked for.
+            home = address
+        if not same_site(address, home):
+            # An advertisement took the page's own place, and nothing in it is the page's.
+            if returns == RETURN_LIMIT:
+                return
+            returns += 1
+            with contextlib.suppress(DevToolsError):
+                page.open(home)
+            opened, press_at, documents = time.monotonic(), math.inf, []
+        for document in documents:
+            sight.add(document)
+        if sight.check():
+            return
+        now = time.monotonic()
+        ready = bool(documents) and (documents[0].loaded or now - opened >= LOAD_SECONDS)
+        quiet = quiet + ready if sight.size() == size else 0
+        size = sight.size()
+        if any(lead.certain for lead in sight.leads()):
+            certain_since = min(certain_since, now)
+            if now - certain_since >= SETTLE_SECONDS:
+                return
+        elif quiet >= QUIET_LIMIT:
+            return
+        elif ready and press_at == math.inf:
+            press_at = now + PRESS_AFTER_SECONDS
+        elif ready and now >= press_at and sight.presses < PRESS_LIMIT:
+            # It may go elsewhere just then, or be too busy to say where its play button is.
+            with contextlib.suppress(DevToolsError):
+                sight.presses += page.press_play(documents[1:])
+            press_at = now + PRESS_AGAIN_SECONDS
+        time.sleep(POLL_SECONDS)
+
+
+# Run by itself
+
+
+def shown_address(address: str) -> str:
+    """An address without what follows its path, which is often the key that lets whoever has it to the stream."""
+    parts = urlsplit(address)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}" + ("?…" if parts.query else "")
+
+
+def shown_length(seconds: float) -> str:
+    return "長度不明" if not seconds else "直播" if seconds == math.inf else format_duration(seconds)
+
+
+def described(sight: Sight) -> str:
+    """What a look showed, for whoever asked for it to read, and to hand on when the video is not in it."""
+    check, found = sight.check(), sight.leads()
+    lines = [f"按了 {sight.presses} 次播放。"]
+    if check:
+        lines.append(f"{host_of(check)} 要求真人驗證，所以看到這裡就停了，沒有再按。")
+    lines.append("找到這些，最可能的在前面：" if found else "沒有找到影片。")
+    lines += [f"  {'內嵌網頁' if lead.is_page else '串流或檔案'}（{shown_length(lead.seconds)}）{shown_address(lead.address)}" for lead in found]
+    lines.append("看過的網頁：")
+    for document in sight.documents.values():
+        videos = "、".join(shown_length(video.seconds) for video in document.videos) or "無"
+        lines.append(f"  {document.width:.0f}×{document.height:.0f}，影片：{videos}，串流清單：{len(document.playlists)} 個　{shown_address(document.address)}")
+    return "\n".join(lines)
+
+
+def main(arguments: Sequence[str]) -> int:
+    browser = find_browser()
+    if len(arguments) != 1 or not is_web_address(arguments[0]):
+        print("用法：python -m videocap.browser_pages 網頁的網址（http:// 或 https:// 開頭，前後加上雙引號）")
+        return 2
+    if not may_be_looked_at(arguments[0]):
+        print("這個網址不用瀏覽器看：YouTube 由 App 直接下載，影片有加密（DRM）的服務不能下載。")
+        return 1
+    if browser is None:
+        print(NO_BROWSER_MESSAGE)
+        return 1
+    print(f"用{browser.name}打開網頁、按下播放（不開視窗，最多等 {LOOK_SECONDS:.0f} 秒，不會下載任何東西）…")
+    try:
+        sight = look(arguments[0], browser)
+    except DevToolsError as error:
+        print(f"沒有順利打開這個網頁：{error}")
+        return 1
+    print(described(sight))
+    return 0 if sight.leads() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

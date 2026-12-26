@@ -1,0 +1,642 @@
+"""Finding a page's video by opening the page in a browser and pressing play. The browser of most tests is a page of
+tests/fake_pages.py, which changes as it is pressed and whose time passes at once; that of a few is the program of
+tests/fake_chromium.py, to see how one is started and ended. With a real browser, the tests marked `browser` find the
+video of small sites on this machine."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator, Optional
+
+import pytest
+
+import videocap.browser_pages as browser_pages
+import videocap.verification as verification
+from fake_pages import AIM, FakePage, Refused, Silence, told, video
+from test_verification import fake_browser, profiles_left
+from videocap.browser_pages import Document, Lead, OpenPage, Sight, Video, leads, look, read_document
+from videocap.verification import Browser, DevToolsError, NoAnswer, SiteCookie, VerifiedSession
+
+
+PAGE = "https://site.example/watch/1"
+PLAYER = "https://player.example/e/1"
+MASTER = "https://cdn.example/hls/master.m3u8"
+LOW = "https://cdn.example/hls/low/index.m3u8"
+FILE = "https://cdn.example/film.mp4"
+# The address of what a script feeds a <video>, which says nothing of where that came from.
+FED = "blob:https://player.example/1"
+# What a browser tells an embedded page of the one around it.
+AROUND = "https://site.example/"
+SMALL = (300, 250)
+FAR = time.time() + 365 * 24 * 3600
+
+
+def embedded(address: str, *videos: dict[str, Any], **more: Any) -> dict[str, Any]:
+    return told(address, *videos, **{"size": (800, 450), "embedded": True, "embedder": AROUND, **more})
+
+
+AD = embedded("https://ads.example/box", video("https://ads.example/ad.mp4", 5, SMALL, playing=True, looped=True, muted=True), size=SMALL)
+CAM = embedded("https://cam.example/live", video("blob:https://cam.example/1", -1, SMALL, playing=True), asked=["https://cam.example/live.m3u8"], size=SMALL)
+
+
+def pages(*tellings: dict[str, Any]) -> list[Document]:
+    return [document for document in map(read_document, tellings) if document]
+
+
+# What a page tells of itself
+
+
+@pytest.mark.parametrize(
+    ("address", "content_type", "expected"),
+    [
+        (MASTER, "", True),
+        ("https://cdn.example/a/manifest.mpd?token=1", "", True),
+        # By the type it was answered with, whatever its name.
+        ("https://cdn.example/secret/list.txt", "application/vnd.apple.mpegurl", True),
+        ("https://cdn.example/x", "application/dash+xml; charset=utf-8", True),
+        # By a name within its query, as when another server fetches it.
+        ("https://site.example/get?from=https%3A%2F%2Fcdn.example%2Fmaster.m3u8", "", True),
+        # What is served from under a playlist's name, or only named after one.
+        ("https://cdn.example/master.m3u8/part-1.ts", "", False),
+        ("https://cdn.example/poster.jpg?of=master.m3u8", "", False),
+        ("https://cdn.example/master.m3u8x", "", False),
+        (FILE, "video/mp4", False),
+        (FED, "", False),
+        ("http://[not-an-address/master.m3u8", "", False),
+        ("", "", False),
+    ],
+)
+def test_a_playlist_is_known_by_its_name_or_its_type(address: str, content_type: str, expected: bool) -> None:
+    assert browser_pages.is_playlist(address, content_type) is expected
+
+
+def test_a_page_is_read_as_it_told_of_itself() -> None:
+    asked = [MASTER, LOW, MASTER, ["https://cdn.example/list.txt", "application/vnd.apple.mpegurl"], ["https://cdn.example/m3u8.json", ""]]
+    telling = told(PAGE + "#top", video(FILE, 90.5), video(FED, -1, playing=True), asked=asked, title="A film")
+    assert read_document(telling) == Document(
+        address=PAGE,
+        title="A film",
+        width=1262,
+        height=748,
+        videos=(Video(FILE, 90.5, 800, 450), Video(FED, math.inf, 800, 450, playing=True)),
+        playlists=(MASTER, LOW, "https://cdn.example/list.txt"),
+    )
+    # A length or a size that is no number is one that is not known.
+    odd = read_document(told(PAGE, video(FILE, None), size=("wide", None)))  # type: ignore[arg-type]
+    assert odd == Document(PAGE, videos=(Video(FILE, 0, 800, 450),))
+
+
+def test_a_page_that_a_script_wrote_is_part_of_the_one_around_it() -> None:
+    written = told("about:srcdoc", video(FED, 600), asked=[MASTER], size=(800, 450), embedded=True)
+    assert read_document(written, PAGE) == Document(PAGE, width=800, height=450, videos=(Video(FED, 600, 800, 450),), playlists=(MASTER,))
+    # With no page around it there is none to speak of: the browser's own empty one, or none that could tell anything.
+    assert read_document(told("about:blank")) is None and read_document(None, PAGE) is None
+
+
+def test_what_a_page_showed_before_is_kept_with_what_it_shows_now() -> None:
+    sight = Sight()
+    advertisement = "https://ads.example/before.mp4"
+    for telling in (
+        told(PAGE, video("", 0), video(advertisement, 15), loaded=False, title="Loading"),
+        told(PAGE, video(FED, 0, SMALL), asked=[MASTER]),
+        told(PAGE, video(FED, 7200), asked=[LOW, MASTER]),
+        told(PAGE, video(FED, 0)),
+    ):
+        for document in pages(telling):
+            sight.add(document)
+    page = sight.documents[PAGE]
+    # The length and the size that were known once, and nothing of the video that had no source yet.
+    assert page.videos == (Video(advertisement, 15, 800, 450), Video(FED, 7200, 800, 450))
+    assert page.playlists == (MASTER, LOW) and page.loaded and page.title == "Loading"
+
+
+def test_a_check_in_the_place_of_a_page_is_told_from_one_in_its_corner() -> None:
+    sight = Sight()
+    for document in pages(told(PAGE), embedded("https://ads.example/box", checked=True, size=(300, 65))):
+        sight.add(document)
+    assert sight.check() == ""
+    sight.add(pages(embedded(PLAYER, checked=True))[0])
+    assert sight.check() == PLAYER
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "expected"),
+    [
+        (PAGE, "https://www.site.example/", True),
+        ("https://play.site.example/1", "https://www.site.example/", True),
+        (PAGE, "https://ads.example/", False),
+        ("https://www.site.com.tw/", "https://play.site.com.tw/", True),
+        # Two names under a country's own .com are two sites.
+        ("https://site.com.tw/", "https://ads.com.tw/", False),
+        ("http://localhost:8000/", "http://localhost:9000/", True),
+        ("http://127.0.0.1/", "http://localhost/", False),
+    ],
+)
+def test_two_addresses_are_of_one_site_by_its_name(one: str, other: str, expected: bool) -> None:
+    assert browser_pages.same_site(one, other) is expected
+
+
+# What of it is worth trying
+
+
+def test_the_pages_own_video_comes_first_and_what_surrounds_it_not_at_all() -> None:
+    preview = video("https://site.example/preview.mp4", 12, playing=True, looped=True, muted=True)
+    found = leads(pages(told(PAGE, preview), AD, CAM, embedded(PLAYER, video(FED, 7200), asked=[MASTER, LOW])))
+    # Its stream, asked for by the page that holds the player; then that page, asked for by the one around it; and last
+    # the playlist of one of the stream's qualities.
+    assert found == [Lead(MASTER, PLAYER, seconds=7200, certain=True), Lead(PLAYER, AROUND, True, 7200), Lead(LOW, PLAYER, seconds=7200, certain=True)]
+
+
+VIMEO = "https://player.vimeo.com/video/76979871"
+
+
+@pytest.mark.parametrize(
+    ("tellings", "expected", "certain"),
+    [
+        pytest.param([told(PAGE)], [], False, id="nothing"),
+        pytest.param([told(PAGE, video(FILE, 90))], [FILE], True, id="a file in the page itself"),
+        pytest.param([told(PAGE, video(MASTER, 90))], [MASTER], True, id="a stream that the browser plays by itself"),
+        # What plays before the film is no measure of it, and is tried after it.
+        pytest.param([told(PAGE, video(FILE, 15), asked=[MASTER])], [MASTER, FILE], False, id="an advertisement before the film"),
+        pytest.param([embedded(PLAYER, video(FED, 7200))], [PLAYER], False, id="a player whose stream does not show"),
+        # yt-dlp knows more of a site that it has an extractor for than a playlist tells.
+        pytest.param([embedded(VIMEO, video(FED, 600), asked=[MASTER])], [VIMEO, MASTER], True, id="a site that yt-dlp knows"),
+        pytest.param([embedded(VIMEO, size=(1, 1))], [], False, id="a site that yt-dlp knows, but only to count visits"),
+        pytest.param([embedded(PLAYER, video(FED, -1), asked=[LOW]), told(PAGE, asked=[MASTER])], [MASTER, LOW, PLAYER], False, id="a live one after others"),
+        pytest.param([embedded(PLAYER, video(FED, -1), asked=[LOW]), told(PAGE, video(FILE, 15), asked=[MASTER])], [MASTER, LOW, PLAYER], False, id="a live one after an advertisement before the film"),
+        pytest.param([told(PAGE, video(FILE, 900, SMALL), asked=[MASTER])], [MASTER, FILE], False, id="a long one in little room"),
+        pytest.param([embedded(PLAYER, video(FILE, 20))], [FILE, PLAYER], False, id="a short clip that is all there is"),
+        pytest.param([told(PAGE, asked=[f"https://cdn.example/{name}.m3u8" for name in "abcde"])], [f"https://cdn.example/{name}.m3u8" for name in "abc"], False, id="no more than a few"),
+    ],
+)
+def test_the_likeliest_is_tried_first(tellings: list[dict[str, Any]], expected: list[str], certain: bool) -> None:
+    found = leads(pages(*tellings))
+    assert [lead.address for lead in found] == expected
+    # Only the page's own video, whole and seen where it plays, is worth waiting no longer for.
+    assert any(lead.certain for lead in found) is certain
+
+
+# Pressing play, and when to stop
+
+
+class Clock:
+    """Time that passes only as it is slept through, and a little with everything that the browser is asked."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class Connection:
+    """The debugging connection of a browser whose page is a FakePage."""
+
+    def __init__(self, page: FakePage, clock: Clock) -> None:
+        self.page = page
+        self.clock = clock
+
+    def call(self, method: str, params: Optional[dict[str, Any]] = None, session: str = "", timeout: Optional[float] = None) -> dict[str, Any]:
+        self.clock.sleep(0.002)
+        try:
+            return self.page.answer(method, params or {}, session)
+        except Silence:
+            self.clock.sleep(browser_pages.ANSWER_SECONDS if timeout is None else timeout)
+            raise NoAnswer(f"{method}: no answer") from None
+        except Refused as error:
+            raise DevToolsError(f"{method}: {error}") from None
+
+
+class Watched:
+    """How a look at a page went that takes these steps."""
+
+    def __init__(self, clock: Clock, *steps: dict[str, Any], stop: Callable[[], bool] = lambda: False, running: Callable[[], Optional[int]] = lambda: None) -> None:
+        self.page = FakePage(list(steps), clock)
+        self.sight = Sight()
+        opened = OpenPage(Connection(self.page, clock))  # type: ignore[arg-type]
+        opened.open(PAGE)
+        self.began = clock.now
+        try:
+            browser_pages.watch(opened, self.sight, SimpleNamespace(poll=running), stop)  # type: ignore[arg-type]
+        finally:
+            self.seconds = clock.now - self.began
+
+    @property
+    def presses(self) -> int:
+        return len(self.page.pressed_at)
+
+    @property
+    def found(self) -> list[str]:
+        return [lead.address for lead in self.sight.leads()]
+
+    @property
+    def opened(self) -> list[str]:
+        return [params["url"] for params in self.page.asked_for("Page.navigate")]
+
+
+@pytest.fixture(name="clock")
+def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    clock = Clock()
+    monkeypatch.setattr(browser_pages, "time", clock)
+    return clock
+
+
+IN_FRAME = {**AIM, "frame": [800, 450]}
+BEFORE = {"page": told(PAGE)}
+WAITING = {"page": told(PAGE), "embedded": [embedded(PLAYER)], "aim": IN_FRAME}
+PLAYING = {"page": told(PAGE), "embedded": [embedded(PLAYER, video(FED, 7200, playing=True), asked=[MASTER])], "aim": IN_FRAME}
+
+
+def test_play_is_pressed_again_until_the_video_plays(clock: Clock) -> None:
+    # The first press opens an advertisement in front of the page, the second brings the player, the third starts it.
+    watched = Watched(clock, BEFORE, {**BEFORE, "popup": True}, WAITING, PLAYING)
+    assert watched.found == [MASTER, PLAYER] and watched.presses == watched.sight.presses == 3
+    # What was in front of the page took none of them, and was closed; and once the video showed there was no waiting.
+    assert watched.page.lost == 0 and not watched.page.popups and watched.seconds < 12
+
+
+def test_where_a_video_plays_nothing_is_pressed(clock: Clock) -> None:
+    short = video(FILE, 20, playing=True)
+    for step in (
+        {"page": told(PAGE, short), "aim": {**AIM, "playing": True}},
+        {"page": told(PAGE), "embedded": [AD, embedded(PLAYER, short)], "aim": IN_FRAME},
+        # One that a script wrote is known by its size too.
+        {"page": told(PAGE), "inside": [told("about:srcdoc", short, size=(800, 450), embedded=True)], "aim": IN_FRAME},
+    ):
+        watched = Watched(clock, step)
+        assert watched.presses == 0 and watched.found[0] == FILE
+    # A preview that plays by itself is no reason not to.
+    moving = embedded(PLAYER, video(FILE, 20, playing=True, looped=True, muted=True))
+    assert Watched(clock, {"page": told(PAGE), "embedded": [moving], "aim": IN_FRAME}).presses > 0
+
+
+def test_a_check_for_a_person_is_not_pressed_at(clock: Clock) -> None:
+    watched = Watched(clock, {"page": told(PAGE, checked=True)}, PLAYING)
+    assert watched.sight.check() == PAGE and watched.presses == 0 and watched.found == [] and watched.seconds < 1
+
+
+def test_what_follows_the_video_at_once_is_waited_for(clock: Clock) -> None:
+    after = {**PLAYING, "embedded": [embedded(PLAYER, video(FED, 7200, playing=True), asked=[MASTER, LOW])]}
+    assert Watched(clock, {**PLAYING, "lasts": 1.0}, after).found == [MASTER, PLAYER, LOW]
+
+
+def test_a_page_with_nothing_to_press_is_not_waited_for_long(clock: Clock) -> None:
+    watched = Watched(clock, {"page": told(PAGE), "aim": None})
+    assert watched.presses == 0 and watched.found == [] and 8 <= watched.seconds < 12
+
+
+def test_a_page_that_never_plays_is_given_up(clock: Clock) -> None:
+    watched = Watched(clock, BEFORE)
+    assert watched.presses == browser_pages.PRESS_LIMIT and watched.found == [] and watched.seconds < browser_pages.LOOK_SECONDS
+    # One that always has something new ends with the time there is.
+    steps = [{"page": told(PAGE), "embedded": [embedded(f"https://ads.example/{number}", size=SMALL)], "aim": None, "lasts": 1.0} for number in range(90)]
+    assert browser_pages.LOOK_SECONDS <= Watched(clock, *steps).seconds < browser_pages.LOOK_SECONDS + 1
+
+
+def test_a_page_that_a_press_led_away_is_gone_back_to(clock: Clock) -> None:
+    advertisement = {"page": told("https://ads.example/offer", video("https://ads.example/long.mp4", 900, playing=True))}
+    watched = Watched(clock, BEFORE, advertisement, BEFORE, PLAYING)
+    # Nothing of what took the page's place is the page's.
+    assert watched.opened == [PAGE, PAGE] and watched.found == [MASTER, PLAYER] and watched.presses == 2
+    # Nor does it have to tell anything itself, as one that is blocked by its name does not, or one that is busy.
+    for silent in ({"page": told("chrome-error://chromewebdata/"), "url": "https://ads.example/offer"}, {"page": told("https://ads.example/offer", silent=True)}):
+        watched = Watched(clock, BEFORE, silent, BEFORE, PLAYING)
+        assert watched.opened == [PAGE, PAGE] and watched.found == [MASTER, PLAYER] and watched.seconds < 15
+    # And not forever.
+    watched = Watched(clock, BEFORE, advertisement, BEFORE, advertisement, BEFORE, advertisement, BEFORE, PLAYING)
+    assert watched.opened == [PAGE] * (1 + browser_pages.RETURN_LIMIT) and watched.found == []
+
+
+def test_what_a_page_tells_as_another_takes_its_place_counts_for_neither(clock: Clock) -> None:
+    # The browser is at the page again already, and it is still the advertisement that answers.
+    between = {"page": told("https://ads.example/offer", video("https://ads.example/long.mp4", 900, playing=True)), "url": PAGE, "lasts": 1.0}
+    assert Watched(clock, between, BEFORE, PLAYING).found == [MASTER, PLAYER]
+
+
+def test_a_page_that_goes_elsewhere_by_itself_is_followed(clock: Clock) -> None:
+    moved = "https://new-name.example/watch/1"
+    after = {"page": told("https://play.new-name.example/1"), "embedded": PLAYING["embedded"], "aim": IN_FRAME}
+    watched = Watched(clock, {"page": told(PAGE), "lasts": 0.7}, {"page": told(moved)}, after)
+    # And so is one that a press led to another part of its own site.
+    assert watched.opened == [PAGE] and watched.found == [MASTER, PLAYER]
+
+
+def test_a_page_held_up_as_it_loads_is_pressed_all_the_same(clock: Clock) -> None:
+    watched = Watched(clock, {"page": told(PAGE, loaded=False)}, PLAYING)
+    assert watched.found == [MASTER, PLAYER]
+    # Not before it had its time, since the script that listens for the press may be what it waits for.
+    assert watched.page.pressed_at[0] - watched.began >= browser_pages.LOAD_SECONDS
+
+
+def test_embedded_pages_that_do_not_answer_take_little_of_the_time(clock: Clock) -> None:
+    stuck = [embedded(f"https://ads.example/{number}", size=SMALL, silent=True) for number in range(4)]
+    watched = Watched(clock, {**BEFORE, "embedded": stuck}, {**PLAYING, "embedded": [*stuck, *PLAYING["embedded"]]})
+    assert watched.found == [MASTER, PLAYER] and watched.seconds < 15
+    # However many there are, the look ends when its time is up.
+    crowd = [embedded(f"https://ads.example/{number}", size=SMALL, silent=True) for number in range(90)]
+    assert Watched(clock, {**BEFORE, "embedded": crowd}).seconds < browser_pages.LOOK_SECONDS + 5
+
+
+def test_a_page_that_is_busy_for_a_while_is_asked_again(clock: Clock) -> None:
+    busy = {"page": told(PAGE, silent=True), "lasts": 5.0}
+    assert Watched(clock, busy, BEFORE, PLAYING).found == [MASTER, PLAYER]
+    # And one that goes elsewhere in the middle of being asked, when it has come to rest.
+    assert Watched(clock, {**BEFORE, "aim": "gone", "lasts": 3.0}, BEFORE, PLAYING).found == [MASTER, PLAYER]
+
+
+def test_a_dialog_is_answered_and_holds_nothing_up(clock: Clock) -> None:
+    watched = Watched(clock, BEFORE, {**BEFORE, "dialog": True}, PLAYING)
+    # The press that opened it was one, though nothing said so.
+    assert watched.found == [MASTER, PLAYER] and watched.sight.presses == watched.presses == 2 and watched.seconds < 10
+    # As its visitor would: a page that asks whether they are of age is worth nothing after a no.
+    assert all(params == {"accept": True} for params in watched.page.asked_for("Page.handleJavaScriptDialog"))
+
+
+def test_an_embedded_page_that_the_browser_has_anew_is_asked_anew(clock: Clock) -> None:
+    assert Watched(clock, BEFORE, WAITING, {**PLAYING, "replaced": True}).found == [MASTER, PLAYER]
+
+
+def test_a_look_ends_when_it_is_told_to_or_the_browser_does(clock: Clock) -> None:
+    asked = iter([False, False, True])
+    watched = Watched(clock, BEFORE, PLAYING, stop=lambda: next(asked))
+    assert watched.presses == 0 and watched.seconds < 2
+    ended = iter([None, None, 1])
+    with pytest.raises(DevToolsError, match="went away"):
+        Watched(clock, BEFORE, PLAYING, running=lambda: next(ended))
+
+
+def test_nothing_is_downloaded_from_the_first_moment_on(clock: Clock) -> None:
+    calls = Watched(clock, PLAYING).page.calls
+    assert calls.index(("Browser.setDownloadBehavior", {"behavior": "deny"})) < calls.index(("Page.navigate", {"url": PAGE}))
+
+
+# The browser
+
+
+@pytest.fixture(name="quick")
+def quick_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_pages, "_agents", {})
+    for name, seconds in (("POLL_SECONDS", 0.05), ("PRESS_AFTER_SECONDS", 0.1), ("PRESS_AGAIN_SECONDS", 0.2), ("SETTLE_SECONDS", 0.2)):
+        monkeypatch.setattr(browser_pages, name, seconds)
+
+
+def chosen_browser() -> Browser:
+    browser = verification.find_browser()
+    assert browser is not None
+    return browser
+
+
+def test_a_browser_is_opened_without_a_window_and_named_as_with_one(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "arguments.json"
+    hidden = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36"
+    fake_browser(tmp_path, monkeypatch, steps=[BEFORE, {**BEFORE, "popup": True}, WAITING, PLAYING], user_agent=hidden, argv_log=str(log))
+    sight = look(PAGE, chosen_browser(), proxy="socks5://someone:secret@proxy.example:1080")
+    assert [lead.address for lead in sight.leads()] == [MASTER, PLAYER] and sight.presses == 3
+    arguments = json.loads(log.read_text(encoding="utf-8"))
+    # Told on the command line, which is what covers the pages that a page embeds too.
+    assert "--headless=new" in arguments and f"--user-agent={hidden.replace('Headless', '')}" in arguments
+    assert "--proxy-server=socks5://proxy.example:1080" in arguments and not any("secret" in argument for argument in arguments)
+    # It starts at an empty page, for there is more to tell it before it asks the site for anything.
+    assert arguments[-1] == "about:blank" and profiles_left() == []
+
+
+def test_a_browser_has_the_session_of_a_check_that_was_passed(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    arguments, calls = tmp_path / "arguments.json", tmp_path / "calls.jsonl"
+    fake_browser(tmp_path, monkeypatch, steps=[PLAYING], argv_log=str(arguments), call_log=str(calls))
+    cookies = (
+        SiteCookie("cf_clearance", "good", ".site.example", "/", FAR, True, True),
+        SiteCookie("site", "abc", "site.example", "/watch"),
+        SiteCookie("old", "gone", "site.example", "/", 1.0),
+    )
+    look(PAGE, chosen_browser(), VerifiedSession("site.example", cookies, "The owner's own browser"))
+    # It introduces itself as the one that passed the check, and has its cookies before it asks for the page.
+    assert "--user-agent=The owner's own browser" in json.loads(arguments.read_text(encoding="utf-8"))
+    given = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+    names = [name for name, _ in given]
+    assert names.index("Storage.setCookies") < names.index("Page.navigate") and "Browser.getVersion" not in names
+    assert given[names.index("Storage.setCookies")][1]["cookies"] == [
+        {"name": "cf_clearance", "value": "good", "path": "/", "secure": True, "httpOnly": True, "expires": FAR, "domain": ".site.example"},
+        # Given with a domain, it would be one for the subdomains too.
+        {"name": "site", "value": "abc", "path": "/watch", "secure": False, "httpOnly": False, "url": "http://site.example/watch"},
+    ]
+
+
+def test_a_browser_that_does_not_open_the_page_says_so(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_pages, "window_agent", lambda browser: "")
+    fake_browser(tmp_path, monkeypatch, steps=[{**BEFORE, "refuses": "net::ERR_NAME_NOT_RESOLVED"}])
+    with pytest.raises(DevToolsError, match="ERR_NAME_NOT_RESOLVED"):
+        look(PAGE, chosen_browser())
+    # Closed while the page still loads.
+    fake_browser(tmp_path, monkeypatch, steps=[{"page": told(PAGE, loaded=False)}], exit_after=1.5)
+    with pytest.raises(DevToolsError, match="went away|ended as it started"):
+        look(PAGE, chosen_browser())
+    fake_browser(tmp_path, monkeypatch, exit_at_once=True)
+    with pytest.raises(DevToolsError):
+        look(PAGE, chosen_browser())
+    with pytest.raises(DevToolsError):
+        look(PAGE, Browser("Chrome", tmp_path / "removed.exe"))
+    assert profiles_left() == []
+
+
+@pytest.mark.parametrize("address", ["https://www.youtube.com/watch?v=abc123def45", "https://youtu.be/abc123def45", "https://www.netflix.com/watch/1", "file:///C:/Windows/win.ini", "--headless", ""])
+def test_only_a_page_that_may_be_looked_at_is_opened(monkeypatch: pytest.MonkeyPatch, address: str) -> None:
+    opened: list[Any] = []
+    monkeypatch.setattr(browser_pages, "launch", lambda *args: opened.append(args))
+    with pytest.raises(ValueError):
+        look(address, Browser("Chrome", Path("chrome")))
+    assert not opened
+
+
+def test_a_look_waits_for_the_one_before_it_unless_it_is_told_to_stop(quick: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[Any] = []
+    monkeypatch.setattr(browser_pages, "launch", lambda *args: opened.append(args))
+    asked = iter([False, False, True])
+    with browser_pages._looking:
+        assert look(PAGE, Browser("Chrome", Path("chrome")), should_stop=lambda: next(asked)).leads() == []
+    assert not opened
+
+
+# Run by itself
+
+
+def test_what_a_look_showed_is_told_without_the_keys_in_its_addresses(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    sight = Sight()
+    sight.presses = 3
+    for document in pages(told(PAGE), CAM, embedded(PLAYER, video(FED, 7200), video(FILE), asked=[MASTER + "?key=secret"])):
+        sight.add(document)
+    asked: list[Any] = []
+    monkeypatch.setattr(browser_pages, "find_browser", lambda: Browser("Chrome", Path("chrome")))
+    monkeypatch.setattr(browser_pages, "look", lambda *arguments: asked.append(arguments) or sight)
+    assert browser_pages.main([PAGE]) == 0 and asked == [(PAGE, Browser("Chrome", Path("chrome")))]
+    said = capsys.readouterr().out
+    assert "用Chrome打開網頁" in said and "按了 3 次播放" in said and "secret" not in said
+    assert f"  串流或檔案（2:00:00）{MASTER}?…\n  內嵌網頁（2:00:00）{PLAYER}\n" in said
+    assert "  300×250，影片：直播，串流清單：1 個　https://cam.example/live\n" in said and "  800×450，影片：2:00:00、長度不明，串流清單：1 個" in said
+    # A check is told of by the name of its site.
+    sight = Sight()
+    sight.add(pages(told(PAGE, checked=True))[0])
+    assert browser_pages.main([PAGE]) == 1
+    said = capsys.readouterr().out
+    assert "site.example 要求真人驗證" in said and "沒有找到影片" in said
+
+
+def test_why_there_was_no_look_is_told(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(browser_pages, "find_browser", lambda: None)
+    assert browser_pages.main([PAGE]) == 1 and verification.NO_BROWSER_MESSAGE in capsys.readouterr().out
+    monkeypatch.setattr(browser_pages, "find_browser", lambda: Browser("Chrome", Path("not-there.exe")))
+    monkeypatch.setattr(browser_pages, "_agents", {})
+    for arguments, code, expected in (
+        ([], 2, "用法"),
+        (["site.example/watch/1"], 2, "用法"),
+        (["https://youtu.be/abc123def45"], 1, "YouTube 由 App 直接下載"),
+        ([PAGE], 1, "沒有順利打開這個網頁"),
+    ):
+        assert browser_pages.main(arguments) == code
+        assert expected in capsys.readouterr().out
+
+
+# With a real browser
+
+
+class LocalPages:
+    """A site on this machine, of pages given as text."""
+
+    def __init__(self, host: str) -> None:
+        pages: dict[str, tuple[str, str]] = {}
+        asked: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                path = self.path.partition("?")[0]
+                asked.append(path)
+                kind, text = pages.get(path, ("", ""))
+                self.send_response(200 if kind else 404)
+                self.send_header("Content-Type", kind or "text/plain")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                if kind == "application/octet-stream":
+                    self.send_header("Content-Disposition", "attachment")
+                self.send_header("Content-Length", str(len(text.encode())))
+                self.end_headers()
+                self.wfile.write(text.encode())
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.pages, self.asked = pages, asked
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.address = f"http://{host}:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def add(self, path: str, text: str, kind: str = "text/html; charset=utf-8") -> str:
+        self.pages[path] = (kind, text)
+        return self.address + path
+
+
+@pytest.fixture(name="two_sites")
+def two_sites_fixture() -> Iterator[tuple[LocalPages, LocalPages]]:
+    """Two that a browser takes for sites of their own, and so runs apart."""
+    sites = LocalPages("127.0.0.1"), LocalPages("localhost")
+    yield sites
+    for site in sites:
+        site.server.shutdown()
+        site.server.server_close()
+
+
+@pytest.fixture(name="real_browser")
+def real_browser_fixture(tmp_path: Path) -> Browser:
+    real = verification.find_browser()
+    if real is None:
+        pytest.skip("no Chromium-based browser here")
+    if sys.platform == "win32":
+        return real
+    # In a container it is run by root, whom it refuses otherwise.
+    launcher = tmp_path / "browser"
+    launcher.write_text(f'#!/bin/sh\nexec "{real.path}" --no-sandbox "$@"\n', encoding="utf-8")
+    launcher.chmod(0o755)
+    return Browser(real.name, launcher)
+
+
+STYLE = "<style>body{margin:0}.player{position:relative;width:800px;height:450px}.play{position:absolute;inset:0;margin:auto;width:80px;height:80px;background:red}iframe{border:0}</style>"
+# A player's script: it is told where the stream is, asks for its playlist, and feeds a <video> two hours of nothing.
+FEED = """
+async function feed(video, playlist, seconds) {
+  await fetch(playlist);
+  const source = new MediaSource();
+  video.src = URL.createObjectURL(source);
+  source.onsourceopen = () => { source.addSourceBuffer('video/mp4; codecs="avc1.42c00b"'); source.duration = seconds; };
+  video.play().catch(() => {});
+}
+"""
+
+
+@pytest.mark.browser
+def test_a_real_browser_finds_the_stream_that_a_press_of_play_brings(two_sites: tuple[LocalPages, LocalPages], real_browser: Browser) -> None:
+    """Needs Chrome, Edge or Brave on this machine, which is run without a window: pytest -m browser."""
+    site, player = two_sites
+    # Named as no playlist is, and known by its type.
+    playlist = player.add("/secret/list.txt", "#EXTM3U\n", "application/vnd.apple.mpegurl")
+    advertisement = player.add("/offer", "<title>Offer</title><h1>Buy</h1>")
+    site.add("/setup.exe", "MZ", "application/octet-stream")
+    embed = player.add(
+        "/e/1",
+        f"""<!doctype html>{STYLE}<div class=player><button class=play aria-label=Play></button></div><script>{FEED}
+        document.querySelector("button").onclick = event => {{
+          const video = document.createElement("video");
+          video.style.cssText = "width:800px;height:450px";
+          event.target.replaceWith(video);
+          feed(video, "{playlist}", 7200);
+        }};</script>""",
+    )
+    page = site.add(
+        "/watch",
+        f"""<!doctype html><title>A film</title>{STYLE}<div class=player><div class="play-button play"></div></div><script>
+        let presses = 0;
+        addEventListener("beforeunload", event => {{ event.preventDefault(); event.returnValue = "stay"; }});
+        document.querySelector(".play").onclick = () => {{
+          presses += 1;
+          if (presses === 1) return alert("Hello");
+          if (presses === 2) return location.assign("/setup.exe");
+          if (presses === 3) return open("{advertisement}");
+          document.querySelector(".player").innerHTML = '<iframe src="{embed}" width=800 height=450></iframe>';
+        }};</script>""",
+    )
+    sight = look(page, real_browser)
+    # A dialog, a download and an advertisement took a press each, and the player that the fourth brought the fifth.
+    assert sight.leads() == [Lead(playlist, embed, seconds=7200, certain=True), Lead(embed, f"{site.address}/", True, 7200)]
+    assert sight.presses == 5 and sight.documents[page].title == "A film" and "/offer" in player.asked and "/setup.exe" in site.asked
+    assert profiles_left() == []
+
+
+@pytest.mark.browser
+def test_a_real_browser_presses_the_player_and_neither_a_check_nor_a_preview(two_sites: tuple[LocalPages, LocalPages], real_browser: Browser) -> None:
+    """Needs Chrome, Edge or Brave on this machine, which is run without a window: pytest -m browser."""
+    site, _ = two_sites
+    playlist = site.add("/master.m3u8", "#EXTM3U\n", "application/vnd.apple.mpegurl")
+    # The player's video is within an element of the page's own making, and the pictures below have play buttons too.
+    pictures = "".join(f"<div style='position:relative;width:320px;height:180px;float:left'><i class=play onclick=\"fetch('/wrong')\"></i>{number}</div>" for number in range(8))
+    page = site.add(
+        "/watch",
+        f"""<!doctype html>{STYLE}<h1>A film</h1><div class=player><div class=play></div></div>{pictures}<script>{FEED}
+        document.querySelector(".player .play").onclick = () => {{
+          const own = document.createElement("own-player");
+          const root = own.attachShadow({{mode: "open"}});
+          root.innerHTML = '<video style="width:800px;height:450px"></video>';
+          document.querySelector(".player").replaceChildren(own);
+          feed(root.querySelector("video"), "{playlist}", 900);
+        }};</script>""",
+    )
+    sight = look(page, real_browser)
+    assert sight.leads() == [Lead(playlist, page, seconds=900, certain=True)] and sight.presses == 1 and "/wrong" not in site.asked
+    check = site.add("/check", f"<title>Just a moment...</title>{STYLE}<script>window._cf_chl_opt = {{}}; onclick = () => fetch('/wrong');</script><div class=player><div class=play></div></div>")
+    sight = look(check, real_browser)
+    assert sight.check() == check and sight.presses == 0 and sight.leads() == [] and "/wrong" not in site.asked

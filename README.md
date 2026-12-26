@@ -342,6 +342,6 @@ App 透過 `localhost` 連線來判斷「本機」。如果在同一台電腦上
 .venv\Scripts\python.exe -m ruff check .
 ```
 
-`pytest` 不連網，約 1,900 項測試、5–10 分鐘，用真正的 yt-dlp 和 ffmpeg 處理本機的假 YouTube 資料。`pytest -m browser` 會開一個真的 Chrome、Edge 或 Brave（不開視窗），測試驗證視窗讀得到瀏覽器的 cookies；平常的測試用一個假的瀏覽器程式代替。`pytest -m network` 會真的連到 YouTube：約下載 15 次一部 19 秒的影片和一次 4 分鐘的音樂影片，也會搜尋、列出頻道並查詢 SponsorBlock，太常執行可能被 YouTube 暫時限制。最後幾項會連到其他網站：從 Internet Archive 下載一部 1 分鐘的影片，從 MDN 下載一個 5 秒的 `.mp4`；只想跑這幾項可以用 `-k` 指定，例如 `pytest -m network -k "another_site or elsewhere or direct_link"`。其他網站的離線測試會在本機開一個小型 HTTP 伺服器，提供影片檔、含 `<video>` 的網頁和 m3u8。
+`pytest` 不連網，約 2,200 項測試、5–10 分鐘，用真正的 yt-dlp 和 ffmpeg 處理本機的假 YouTube 資料。`pytest -m browser` 會開一個真的 Chrome、Edge 或 Brave（不開視窗），測試驗證視窗讀得到瀏覽器的 cookies，以及在本機的測試網頁上按下播放後找得到影片的串流；平常的測試用一個假的瀏覽器程式代替。`pytest -m network` 會真的連到 YouTube：約下載 15 次一部 19 秒的影片和一次 4 分鐘的音樂影片，也會搜尋、列出頻道並查詢 SponsorBlock，太常執行可能被 YouTube 暫時限制。最後幾項會連到其他網站：從 Internet Archive 下載一部 1 分鐘的影片，從 MDN 下載一個 5 秒的 `.mp4`；只想跑這幾項可以用 `-k` 指定，例如 `pytest -m network -k "another_site or elsewhere or direct_link"`。其他網站的離線測試會在本機開一個小型 HTTP 伺服器，提供影片檔、含 `<video>` 的網頁和 m3u8。
 
-程式放在 `videocap/`：下載引擎與佇列不依賴 Streamlit，介面都在 `videocap/ui/`，`main.py` 只是 Streamlit 的進入點，`python -m videocap` 是啟動器。GitHub Actions 會在 Linux 和 Windows 上跑測試並建置 Docker 映像檔，也會在 macOS 上做基本檢查。
+程式放在 `videocap/`：下載引擎與佇列不依賴 Streamlit，介面都在 `videocap/ui/`，`main.py` 只是 Streamlit 的進入點，`python -m videocap` 是啟動器。`python -m videocap.browser_pages "網址"` 會用瀏覽器（不開視窗）打開一個網頁、按下播放，列出看到的影片和串流，不會下載：這是用來找「播放器要靠網頁腳本產生」的影片，App 本身還沒有用到。GitHub Actions 會在 Linux 和 Windows 上跑測試並建置 Docker 映像檔，也會在 macOS 上做基本檢查。
