@@ -127,6 +127,14 @@ PLAIN_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它內嵌的 Yo
 # After a check for a person, which must come first in its message to be told for one.
 CHECK_IS_ELSEWHERE = "被要求驗證的不是你貼的網頁，是它的播放器或內嵌網頁所在的網站（{host}）。"
 TRIED_ALL = "已試過：{tried}，都沒有找到可以下載的影片。"
+# And of a page that was read, whose text gave nothing to try: no video, no player to go into, no stream in its scripts.
+# Not "this site is not supported", which is what yt-dlp's own words come to for it: the page was read. A player that a
+# script puts together once the page has loaded, or been clicked, is out of reach, since no script of a page is run.
+NOTHING_TO_TRY = (
+    "App 讀到了這個網頁，但網頁文字裡找不到任何影片的線索：沒有影片檔、沒有可以跟進的內嵌播放器（iframe），播放器腳本裡也沒有串流網址。"
+    "如果這個網頁其實有影片，常見原因是播放器要等網頁開啟、或按下播放之後，才由腳本把它建出來；App 只讀網頁的文字、不執行網頁的腳本，所以讀不到這種播放器。"
+    "可以在瀏覽器裡按播放，用開發人員工具（F12）的 Network 頁找出 .m3u8 或 .mp4 的網址，直接貼到這裡；需要時在「進階 yt-dlp 參數」加上 --referer 和網頁的網址。"
+)
 OUT_OF_TIME = "找影片花的時間超過上限，沒有再試其餘的。"
 OUT_OF_TIME_AFTER = "找影片花的時間超過上限，沒有再試其餘的；已試過：{tried}。"
 
@@ -518,6 +526,8 @@ class StreamSearch:
         self.other_sites = other_sites
         self.should_stop = should_stop or never
         self.title = self.thumbnail = ""
+        # Whether the page itself gave its text, which is what tells a page with nothing to follow from one not read.
+        self.page_read = False
         # The Referer the owner typed, which is sent in place of any that the search works out.
         headers = self.ydl_opts.get("http_headers") or {}
         self.owner_referer = next((str(value).strip() for name, value in headers.items() if str(name).lower() == "referer"), "")
@@ -615,6 +625,7 @@ class StreamSearch:
         page = self.read(self.url)
         if page is None:
             return
+        self.page_read = True
         self.title, self.thumbnail = page_title(page.text), page_thumbnail(page.text, self.url)
         addresses = [address for address in find_stream_addresses(page.text, self.url) if not self.leads_inside(address, self.url)]
         for address in addresses[:STREAM_TRIES]:
@@ -695,7 +706,9 @@ class StreamSearch:
         """What a search that found nothing is told as, given what the page's own run said. A check for a person comes
         before anything else: it is what the person can do something about, and a later candidate that merely held
         no video says nothing against it. Then a stream that was found and could not be read, then an embedded page
-        that refused. When every candidate simply held nothing, the page's own words stand, with what was tried."""
+        that refused. When every candidate simply held nothing, the page's own words stand, with what was tried; and
+        when a page that was read gave nothing to try, with what that comes to (NOTHING_TO_TRY). A page that was not
+        read at all has only its own words: nothing is known of what is in it."""
         tried_names = "、".join(dict.fromkeys(stream.name() for stream in self.handed))
         if self.checks:
             chosen = self.checks[0]
@@ -708,8 +721,12 @@ class StreamSearch:
             about = next(iter([*streams, *refused]), None)
             if about:
                 chosen = Failure(f"{about.stream.found_but_failed()}{about.error}", about.verify_url, about)
+            elif tried_names and not self.out_of_time:
+                chosen = Failure(f"{page_error}\n\n{TRIED_ALL.format(tried=tried_names)}")
+            elif self.page_read and not tried_names and not self.out_of_time:
+                chosen = Failure(f"{page_error}\n\n{NOTHING_TO_TRY}")
             else:
-                chosen = Failure(f"{page_error}\n\n{TRIED_ALL.format(tried=tried_names)}" if tried_names and not self.out_of_time else page_error)
+                chosen = Failure(page_error)
         error = chosen.error
         if chosen.tried and chosen.tried.stream.kind != PLAIN:
             error = add_overridden_referer_advice(error, self.owner_referer, chosen.tried.stream.headers()["Referer"])
