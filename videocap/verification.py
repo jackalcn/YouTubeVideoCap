@@ -285,6 +285,8 @@ class DevTools:
         # No proxy: the address is this machine's own, and a system proxy would not know it.
         self._socket = connect(url, proxy=None, max_size=None, open_timeout=timeout)
         self._last = 0
+        # What the browser tells beside its answers is kept only while somebody has put a list here for it.
+        self.heard: Optional[list[dict[str, Any]]] = None
 
     def call(self, method: str, params: Optional[dict[str, Any]] = None, session: str = "", timeout: Optional[float] = None) -> dict[str, Any]:
         """`timeout` is for a command that may take longer than the others, such as opening a page."""
@@ -304,6 +306,8 @@ class DevTools:
                 raise NoAnswer(f"{method}: no answer") from None
             # What else the browser says, such as events, is not what was asked for.
             if reply.get("id") != self._last:
+                if self.heard is not None:
+                    self.heard.append(reply)
                 continue
             if "error" in reply:
                 raise DevToolsError(f"{method}: {reply['error'].get('message') or reply['error']}")

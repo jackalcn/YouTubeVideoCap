@@ -90,6 +90,10 @@ def handle(connection: Any) -> None:
             continue
         except Refused as error:
             reply = {"id": message["id"], "error": {"message": str(error)}}
+        if page:
+            for event in page.events:
+                connection.send(json.dumps(event))
+            page.events.clear()
         connection.send(json.dumps(reply))
         if message["method"] == "Browser.close":
             os._exit(0)

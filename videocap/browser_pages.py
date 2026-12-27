@@ -16,7 +16,9 @@ was. So such tabs are closed, and play is pressed again while nothing plays, a f
 A site's check for a person is not passed here, nor pressed at: a page that shows one ends the look, and its owner can
 pass it in a window (see videocap.verification). Nothing that a page has the browser download is kept.
 
-Run by itself, as python -m videocap.browser_pages ADDRESS, it says what a look at that page shows."""
+Run by itself, as python -m videocap.browser_pages ADDRESS, it says what a look at that page shows. With --detail it
+says also what was pressed and what the page was made of, to tell why no player came; with --window the browser has a
+window, and play is pressed in it by whoever runs the command, for a page that a press from here brings no player of."""
 
 from __future__ import annotations
 
@@ -47,11 +49,13 @@ from videocap.verification import (
     VerifiedSession,
     browser_proxy,
     close_browser,
+    ended_soon,
     find_browser,
     launch,
     no_browser_reason,
     read_endpoint,
     remove_stale_profiles,
+    unavailable_reason,
 )
 
 
@@ -85,6 +89,8 @@ LONG_SECONDS = 60.0
 # The room that a page gives its own player, and seldom an advertisement: those are 300 pixels wide, or low.
 PLAYER_WIDTH, PLAYER_HEIGHT = 400, 220
 LEAD_LIMIT = 3
+# How long a window is left open for whoever presses play in it.
+WINDOW_SECONDS = 180.0
 
 EMPTY_PAGE = "about:blank"
 # On the browser's command line, over what launch tells it. A page that asks for the camera, or to send notifications,
@@ -98,6 +104,8 @@ HIDDEN_ARGUMENTS = (
     "--disable-background-networking",
     "--disable-component-update",
 )
+# The same for a browser that has a window: it is the owner who presses play there, and hears what plays.
+WINDOW_ARGUMENTS = tuple(argument for argument in HIDDEN_ARGUMENTS if argument not in ("--headless=new", "--mute-audio"))
 # What a browser calls itself when it runs without a window, and with one.
 HIDDEN_NAME, WINDOW_NAME = "HeadlessChrome/", "Chrome/"
 
@@ -149,11 +157,11 @@ LOOK_SCRIPT = "/* look */ (() => {" + VIDEOS_SCRIPT + r"""
     asked: asked.filter(([name, type]) => name && /m3u8|\.mpd|mpegurl|dash\+xml/i.test(name + " " + type)).slice(0, 60),
   });
 })()"""
-# Where to press: the play button of the biggest player there is, or else the middle of that player. The button is one
-# that says so in its name or its label, in the middle of a box with the size and the shape of a player: the page's
-# other videos have play buttons too, on smaller pictures. Told with it is whether a video plays there already, or how
-# big the embedded page there is, which only the browser can look into.
-AIM_SCRIPT = "/* aim */ (() => {" + VIDEOS_SCRIPT + r"""
+# What a press may be aimed at, for AIM_SCRIPT to choose and DESCRIBE_SCRIPT to tell of: the play button of the biggest
+# player there is, or else the middle of that player. The button is one that says so in its name or its label, in the
+# middle of a box with the size and the shape of a player: the page's other videos have play buttons too, on smaller
+# pictures.
+STAGE_SCRIPT = VIDEOS_SCRIPT + r"""
   const boxOf = element => {
     const box = element.getBoundingClientRect(), style = getComputedStyle(element);
     return box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none" ? box : null;
@@ -183,6 +191,15 @@ AIM_SCRIPT = "/* aim */ (() => {" + VIDEOS_SCRIPT + r"""
     if (!(element.localName === "video" && element.loop && element.muted)) offer(element, element, 1.1);
   for (const element of document.querySelectorAll("[class*=player i],[id*=player i],[class*=video i],[id*=video i],[class*=embed i],[id*=embed i]"))
     offer(element, element, 0.5);
+  // What an element is, in a few words: what it is called, and how big.
+  const label = element => {
+    const box = element.getBoundingClientRect(), classes = [...(element.classList || [])].slice(0, 3).map(name => "." + name).join("");
+    return (element.localName + (typeof element.id === "string" && element.id ? "#" + element.id : "") + classes + " " + Math.round(box.width) + "×" + Math.round(box.height)).slice(0, 120);
+  };
+"""
+# Where to press. Told with it is whether a video plays there already, or how big the embedded page there is, which only
+# the browser can look into; and what is there, and what is hit there, which is what covers it if that is another.
+AIM_SCRIPT = "/* aim */ (() => {" + STAGE_SCRIPT + r"""
   if (!best) return "null";
   best.stage.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
   const [x, y] = middle(best.element.getBoundingClientRect());
@@ -192,7 +209,50 @@ AIM_SCRIPT = "/* aim */ (() => {" + VIDEOS_SCRIPT + r"""
   };
   const playing = videos.some(video => !video.paused && !video.ended && !(video.loop && video.muted) && isThere(video));
   const frame = [...document.querySelectorAll("iframe")].find(isThere);
-  return JSON.stringify({x, y, playing, frame: frame ? [frame.clientWidth, frame.clientHeight] : null});
+  const hit = document.elementFromPoint(x, y);
+  return JSON.stringify({x, y, playing, frame: frame ? [frame.clientWidth, frame.clientHeight] : null, target: label(best.element), hit: hit ? label(hit) : ""});
+})()"""
+# What is at the place where the player should be, what else has the name of one, what covers the page, and what the page
+# has asked for: for whoever wants to know why no player came.
+DESCRIBE_SCRIPT = "/* describe */ (() => {" + STAGE_SCRIPT + r"""
+  const isShown = element => {
+    const style = getComputedStyle(element), box = element.getBoundingClientRect();
+    return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0 && box.width > 0 && box.height > 0;
+  };
+  const textOf = element => (element.innerText || "").trim().replace(/\s+/g, " ").slice(0, 30);
+  const stage = [], inStage = new Set();
+  const add = (element, depth) => {
+    if (stage.length >= 24 || depth > 3) return;
+    inStage.add(element);
+    stage.push({depth, what: label(element), shown: isShown(element), text: textOf(element)});
+    for (const child of element.children) add(child, depth + 1);
+  };
+  if (best) add(best.stage, 0);
+  const isPlayer = element => /^(?:iframe|video)$/.test(element.localName) || /(?<!dis)play/i.test(element.id + " " + element.getAttribute("class"));
+  const others = [...document.querySelectorAll("iframe,video,[class*=play i],[id*=play i]")]
+    .filter(element => !inStage.has(element) && isPlayer(element)).slice(0, 12).map(element => ({what: label(element), shown: isShown(element)}));
+  const covers = [];
+  for (const element of document.querySelectorAll("body *")) {
+    if (covers.length >= 8) break;
+    const style = getComputedStyle(element);
+    if (style.position !== "fixed" && !(style.position === "absolute" && Number(style.zIndex) >= 1)) continue;
+    const box = element.getBoundingClientRect();
+    if (box.width * box.height >= innerWidth * innerHeight / 5 && isShown(element))
+      covers.push({what: label(element), position: style.position, z: style.zIndex, text: textOf(element)});
+  }
+  const early = new Set(["fetch", "xmlhttprequest", "iframe", "video", "other"]);
+  const named = entry => {
+    try {
+      const url = new URL(entry.name);
+      if (!/^https?:$/.test(url.protocol)) return "";
+      return entry.initiatorType + " " + url.host + url.pathname + (entry.responseStatus >= 400 ? " → " + entry.responseStatus : "");
+    } catch (error) { return ""; }
+  };
+  const asked = performance.getEntriesByType("resource");
+  const requests = [...new Set([
+    ...asked.filter(entry => early.has(entry.initiatorType)), ...asked.filter(entry => entry.initiatorType === "script"),
+  ].map(named).filter(Boolean))].slice(0, 40);
+  return JSON.stringify({width: innerWidth, height: innerHeight, webdriver: navigator.webdriver, stage, others, covers, requests});
 })()"""
 
 
@@ -445,7 +505,7 @@ def leads(documents: Iterable[Document]) -> list[Lead]:
 
 
 class OpenPage:
-    """The one page that a hidden browser is used for, asked over the browser's debugging connection."""
+    """The one page that a browser is used for, asked over the browser's debugging connection."""
 
     def __init__(self, devtools: DevTools) -> None:
         self.devtools = devtools
@@ -456,6 +516,8 @@ class OpenPage:
         self.sessions: dict[str, str] = {}
         # Until when each embedded page that did not answer is let be.
         self.busy: dict[str, float] = {}
+        # Where play was pressed last, and what was there.
+        self.aimed: dict[str, Any] = {}
         # A page may start a download by itself, and so may the advertisement that takes a press of play.
         devtools.call("Browser.setDownloadBehavior", {"behavior": "deny"})
         # The browser takes an answer to a page's dialog only from who asked to be told of what goes on in the page.
@@ -481,21 +543,25 @@ class OpenPage:
         if answer.get("errorText"):
             raise DevToolsError(f"the page did not open: {answer['errorText']}")
 
-    def answer_dialog(self) -> None:
+    def answer_dialog(self) -> bool:
         """Says yes to a dialog of the page, if it has one open, which holds the page until somebody does: to having read
-        it, to being of age, to leaving."""
-        with contextlib.suppress(DevToolsError):
+        it, to being of age, to leaving. Returns whether there was one."""
+        try:
             self.devtools.call("Page.handleJavaScriptDialog", {"accept": True}, self.session(self.target))
+        except DevToolsError:
+            return False
+        return True
 
-    def close_others(self) -> bool:
-        """Closes what a press opened beside the page, and brings the page back: one behind another is not pressed."""
-        others = [str(info["targetId"]) for info in self.targets() if info.get("type") == "page" and info.get("targetId") != self.target]
-        for target in others:
+    def close_others(self) -> list[str]:
+        """Closes what a press opened beside the page, and brings the page back: one behind another is not pressed.
+        Returns the addresses of what it closed."""
+        others = [info for info in self.targets() if info.get("type") == "page" and info.get("targetId") != self.target]
+        for info in others:
             with contextlib.suppress(DevToolsError):
-                self.devtools.call("Target.closeTarget", {"targetId": target})
+                self.devtools.call("Target.closeTarget", {"targetId": str(info["targetId"])})
         if others:
             self.devtools.call("Page.bringToFront", {}, self.session(self.target))
-        return bool(others)
+        return [str(info.get("url") or "") for info in others]
 
     def ask(self, target: str, script: str) -> Iterator[Any]:
         """What the script tells in each page of this target, the target's own page first. An embedded page of another
@@ -548,11 +614,29 @@ class OpenPage:
         aim = next(self.ask(self.target, AIM_SCRIPT), None)
         if not aim or aim["playing"] or (aim["frame"] and plays_in_a_frame(embedded, *aim["frame"])):
             return False
+        self.aimed = aim
         for kind, held in (("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")):
             event = {"type": kind, "x": aim["x"], "y": aim["y"], "button": held, "clickCount": int(held != "none")}
             with contextlib.suppress(NoAnswer):
                 self.devtools.call("Input.dispatchMouseEvent", event, self.session(self.target), BRIEF_ANSWER_SECONDS)
         return True
+
+    def describe(self) -> list[str]:
+        """What the page is made of where its player should be, what covers it, and what it has asked for, as lines to
+        read: for whoever wants to know why no player came."""
+        return told_of_page(next(self.ask(self.target, DESCRIBE_SCRIPT), None))
+
+    def troubles(self) -> list[str]:
+        """What went wrong in the page until now, as lines to read. The browser has kept account of it, and tells all of
+        it as it is asked to begin telling."""
+        session = self.session(self.target)
+        self.devtools.heard = heard = []
+        try:
+            for account in ("Runtime", "Log"):
+                self.devtools.call(f"{account}.enable", {}, session)
+        finally:
+            self.devtools.heard = None
+        return told_of_troubles(heard)
 
 
 def plays_in_a_frame(embedded: Iterable[Document], width: float, height: float) -> bool:
@@ -578,14 +662,72 @@ def cookie_told_to_a_browser(cookie: SiteCookie) -> dict[str, Any]:
     return told
 
 
+def printable(value: Any) -> str:
+    """Text that a page gave, for the terminal of whoever reads it: without what a terminal would take for a command.
+    Nothing, where it gave none."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", "" if value is None else str(value)).strip()
+
+
+def told_of_page(told: Any) -> list[str]:
+    """What DESCRIBE_SCRIPT told, as lines to read. Nothing when it told nothing."""
+    if not isinstance(told, dict):
+        return []
+    covers = [cover for cover in told.get("covers") or [] if isinstance(cover, dict)]
+    stage, others = ([row for row in told.get(name) or [] if isinstance(row, dict)] for name in ("stage", "others"))
+    requests = [printable(name) for name in told.get("requests") or []]
+    lines = [f"瀏覽器的畫面 {number(told.get('width')):.0f}×{number(told.get('height')):.0f}，navigator.webdriver：{'true' if told.get('webdriver') else 'false'}"]
+    lines.append("蓋在網頁上的東西（固定或浮在上面，佔畫面五分之一以上）：" + ("" if covers else "沒有"))
+    for cover in covers:
+        lines.append(f"  {printable(cover.get('what'))}，{printable(cover.get('position'))}，z-index {printable(cover.get('z'))}，文字「{printable(cover.get('text'))}」")
+    lines.append("選來按的播放器，裡面有：" + ("" if stage else "找不到像播放器的東西"))
+    for row in stage:
+        text = printable(row.get("text"))
+        lines.append("  " * (1 + min(int(number(row.get("depth"))), 4)) + printable(row.get("what")) + ("" if row.get("shown") else "（看不到）") + (f"，文字「{text}」" if text else ""))
+    lines.append("沒有選的，名稱像播放器的東西和內嵌網頁：" + ("" if others else "沒有"))
+    lines += [f"  {printable(row.get('what'))}" + ("" if row.get("shown") else "（看不到）") for row in others]
+    lines.append("網頁要過的東西（只列路徑，沒有圖片和樣式表）：" + ("" if requests else "沒有"))
+    lines += [f"  {name}" for name in requests]
+    return lines
+
+
+def told_of_troubles(heard: Iterable[dict[str, Any]]) -> list[str]:
+    """The errors among what a browser told, as lines to read: those of the page's scripts, and what it asked for and was
+    refused. The last of them, which are those that followed a press, each once."""
+    lines: list[str] = []
+    for event in heard:
+        kind, params = event.get("method"), event.get("params") or {}
+        what: Any = None
+        where = ""
+        if kind == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") or {}
+            what, where = (details.get("exception") or {}).get("description") or details.get("text"), str(details.get("url") or "")
+        elif kind == "Runtime.consoleAPICalled" and params.get("type") == "error":
+            what = " ".join(printable(argument.get("value") or argument.get("description")) for argument in params.get("args") or [])
+        elif kind == "Log.entryAdded" and (params.get("entry") or {}).get("level") == "error":
+            what, where = params["entry"].get("text"), str(params["entry"].get("url") or "")
+        # The first line of it, for what follows is where in the script it was; and no key of an address that it names.
+        text = re.sub(r"\?[^\s'\"<>()]+", "?…", printable((str(what or "").strip().splitlines() or [""])[0]))[:200]
+        if text:
+            lines.append(f"  {text}" + (f"（{shown_address(where)}）" if where else ""))
+    return list(dict.fromkeys(lines))[-15:] or ["  沒有"]
+
+
+def pressed(count: int, aim: dict[str, Any]) -> str:
+    return (
+        f"  第 {count} 次按下播放：位置 ({number(aim.get('x')):.0f}, {number(aim.get('y')):.0f})，"
+        f"選中 {printable(aim.get('target')) or '（不明）'}，那一點上是 {printable(aim.get('hit')) or '（不明）'}"
+    )
+
+
 @contextlib.contextmanager
-def hidden_browser(browser: Browser, agent: str = "", proxy: str = "") -> Iterator[tuple[subprocess.Popen[Any], DevTools]]:
-    """The browser without a window, at an empty page of a new profile, for as long as the block runs."""
+def opened_browser(browser: Browser, agent: str = "", proxy: str = "", window: bool = False) -> Iterator[tuple[subprocess.Popen[Any], DevTools]]:
+    """The browser at an empty page of a new profile, for as long as the block runs: without a window, or with one."""
     profile = Path(tempfile.mkdtemp(prefix=PROFILE_DIR_PREFIX))
     process: Optional[subprocess.Popen[Any]] = None
     devtools: Optional[DevTools] = None
     try:
-        process = launch(browser, EMPTY_PAGE, profile, browser_proxy(proxy), [*HIDDEN_ARGUMENTS, *([f"--user-agent={agent}"] if agent else [])])
+        arguments = [*(WINDOW_ARGUMENTS if window else HIDDEN_ARGUMENTS), *([f"--user-agent={agent}"] if agent else [])]
+        process = launch(browser, EMPTY_PAGE, profile, browser_proxy(proxy), arguments)
         devtools = DevTools(read_endpoint(profile, process), ANSWER_SECONDS)
         yield process, devtools
     finally:
@@ -606,7 +748,7 @@ def window_agent(browser: Browser) -> str:
     except OSError:
         key = (str(browser.path), 0.0)
     if key not in _agents:
-        with hidden_browser(browser) as (_, devtools):
+        with opened_browser(browser) as (_, devtools):
             _agents[key] = str(devtools.call("Browser.getVersion").get("userAgent", "")).replace(HIDDEN_NAME, WINDOW_NAME)
     return _agents[key]
 
@@ -621,13 +763,24 @@ def never() -> bool:
     return False
 
 
-def look(url: str, browser: Browser, passed: Optional[VerifiedSession] = None, proxy: str = "", should_stop: Callable[[], bool] = never) -> Sight:
+def look(
+    url: str,
+    browser: Browser,
+    passed: Optional[VerifiedSession] = None,
+    proxy: str = "",
+    should_stop: Callable[[], bool] = never,
+    say: Optional[Callable[[str], None]] = None,
+    detail: bool = False,
+    window: bool = False,
+) -> Sight:
     """Opens the page in the browser, presses play, and returns what showed: once the page's own video did, or when the
     time is up, the job was stopped, or the page turned out to be a site's check for a person. `passed` is what a
-    browser was given by a site whose check its owner passed, which this one then has too.
+    browser was given by a site whose check its owner passed, which this one then has too. `say` is told what goes on,
+    for whoever wants to know why a look came to what it did, and with `detail` also what the page was made of before the
+    first press and at the end. With a `window` the browser has one, and whoever is at it presses play.
 
-    Raises DevToolsError when the browser does not start or goes away, and when it cannot open the page, and ValueError
-    for an address that is not to be opened: see may_be_looked_at."""
+    Raises DevToolsError when the browser does not start or goes away, which a window may do at its owner's wish, and
+    when it cannot open the page, and ValueError for an address that is not to be opened: see may_be_looked_at."""
     from websockets.exceptions import WebSocketException
 
     if not is_web_address(url) or not may_be_looked_at(url):
@@ -640,10 +793,19 @@ def look(url: str, browser: Browser, passed: Optional[VerifiedSession] = None, p
         remove_stale_profiles()
         if should_stop():
             return sight
-        with hidden_browser(browser, passed.user_agent if passed and passed.user_agent else window_agent(browser), proxy) as (process, devtools):
+        agent = "" if window else passed.user_agent if passed and passed.user_agent else window_agent(browser)
+        with opened_browser(browser, agent, proxy, window) as (process, devtools):
             page = OpenPage(devtools)
             page.open(url, passed)
-            watch(page, sight, process, should_stop)
+            try:
+                watch(page, sight, process, should_stop, say, detail, window)
+                if say and detail:
+                    snapshot(say, "最後，網頁的樣子", page.describe)
+                    snapshot(say, "網頁自己的錯誤訊息", page.troubles)
+            except (DevToolsError, WebSocketException, OSError):
+                # A window is closed by whoever has it, whenever they like, and what was seen till then is the look.
+                if not (window and ended_soon(process)):
+                    raise
     except (WebSocketException, OSError) as error:
         raise DevToolsError(f"the browser went away, or never came: {error}") from error
     finally:
@@ -651,19 +813,37 @@ def look(url: str, browser: Browser, passed: Optional[VerifiedSession] = None, p
     return sight
 
 
-def watch(page: OpenPage, sight: Sight, process: subprocess.Popen[Any], should_stop: Callable[[], bool]) -> None:
-    """Looks at the page again and again, and presses play when that is called for, until there is nothing to wait for."""
+def watch(
+    page: OpenPage,
+    sight: Sight,
+    process: subprocess.Popen[Any],
+    should_stop: Callable[[], bool],
+    say: Optional[Callable[[str], None]] = None,
+    detail: bool = False,
+    window: bool = False,
+) -> None:
+    """Looks at the page again and again, and presses play when that is called for, until there is nothing to wait for.
+    In a `window` play is pressed by whoever is at it, and not here, nor is a dialog answered: what is waited for is a
+    person, who may take minutes, and a window that is closed ends the look. For the others, see look."""
     opened = time.monotonic()
-    ends = opened + LOOK_SECONDS
+    ends = opened + (WINDOW_SECONDS if window else LOOK_SECONDS)
     home = ""
+    listed: list[str] = []
     returns = size = quiet = 0
     press_at = certain_since = math.inf
+    told_first = False
     while time.monotonic() < ends and not should_stop():
         if process.poll() is not None:
+            if window:
+                return
             raise DevToolsError("the browser went away")
-        page.answer_dialog()
+        if not window and page.answer_dialog() and say:
+            say("  網頁跳出了一個對話框，已經按了確定。")
+        closed = page.close_others()
+        if closed and say:
+            say(f"  關掉了 {len(closed)} 個彈出的分頁：" + "、".join(shown_address(each) for each in closed))
         # What a page that was closed had embedded is still listed for a moment, and is no part of this one.
-        documents = [] if page.close_others() else page.documents(ends)
+        documents = [] if closed else page.documents(ends)
         address = page.address()
         if documents and not same_site(documents[0].address, address):
             # The page is between two others, and what was asked is the one that it leaves.
@@ -676,11 +856,18 @@ def watch(page: OpenPage, sight: Sight, process: subprocess.Popen[Any], should_s
             if returns == RETURN_LIMIT:
                 return
             returns += 1
+            if say:
+                say(f"  網頁被帶到別處（{shown_address(address)}），回到原本的網頁。")
             with contextlib.suppress(DevToolsError):
                 page.open(home)
             opened, press_at, documents = time.monotonic(), math.inf, []
         for document in documents:
             sight.add(document)
+        if say:
+            found = [lead.address for lead in sight.leads()]
+            if found and found != listed:
+                say("  目前找到：" + "；".join(shown_address(each) for each in found))
+            listed = found
         if sight.check():
             return
         now = time.monotonic()
@@ -691,35 +878,66 @@ def watch(page: OpenPage, sight: Sight, process: subprocess.Popen[Any], should_s
             certain_since = min(certain_since, now)
             if now - certain_since >= SETTLE_SECONDS:
                 return
-        elif quiet >= QUIET_LIMIT:
+        elif quiet >= QUIET_LIMIT and not window:
             return
-        elif ready and press_at == math.inf:
+        elif ready and not window and press_at == math.inf:
             press_at = now + PRESS_AFTER_SECONDS
         elif ready and now >= press_at and sight.presses < PRESS_LIMIT:
             # It may go elsewhere just then, or be too busy to say where its play button is.
             with contextlib.suppress(DevToolsError):
-                sight.presses += page.press_play(documents[1:])
+                if say and detail and not told_first:
+                    told_first = True
+                    snapshot(say, "按第一下之前，網頁的樣子", page.describe)
+                if page.press_play(documents[1:]):
+                    sight.presses += 1
+                    if say:
+                        say(pressed(sight.presses, page.aimed))
             press_at = now + PRESS_AGAIN_SECONDS
         time.sleep(POLL_SECONDS)
+
+
+def snapshot(say: Callable[[str], None], title: str, tell: Callable[[], list[str]]) -> None:
+    """Has a part of the account of a look told, as far as the page can be asked for it."""
+    say(f"── {title} ──")
+    try:
+        lines = tell()
+    except Exception:
+        # The account of a look is no reason to lose the look.
+        lines = []
+    for line in lines or ["（網頁這時沒有回答）"]:
+        say(line)
 
 
 # Run by itself
 
 
+OPTIONS = ("--detail", "--window")
+USAGE = (
+    "用法：python -m videocap.browser_pages 網頁的網址（http:// 或 https:// 開頭，前後加上雙引號） [--detail] [--window]\n"
+    "  --detail  多說明每一次按在哪裡，按之前和結束時網頁的樣子，以及網頁自己的錯誤訊息\n"
+    "  --window  開一個真的視窗，由你自己按下播放；這裡不按，只看，彈出的廣告分頁會自動關掉"
+)
+
+
 def shown_address(address: str) -> str:
     """An address without what follows its path, which is often the key that lets whoever has it to the stream."""
-    parts = urlsplit(address)
-    return f"{parts.scheme}://{parts.netloc}{parts.path}" + ("?…" if parts.query else "")
+    try:
+        parts = urlsplit(address)
+    except ValueError:
+        return "（網址看不懂）"
+    if not parts.netloc:
+        return printable(address.partition("?")[0].partition("#")[0]) or "（沒有網址）"
+    return printable(f"{parts.scheme}://{parts.netloc}{parts.path}") + ("?…" if parts.query else "")
 
 
 def shown_length(seconds: float) -> str:
     return "長度不明" if not seconds else "直播" if seconds == math.inf else format_duration(seconds)
 
 
-def described(sight: Sight) -> str:
+def described(sight: Sight, window: bool = False) -> str:
     """What a look showed, for whoever asked for it to read, and to hand on when the video is not in it."""
     check, found = sight.check(), sight.leads()
-    lines = [f"按了 {sight.presses} 次播放。"]
+    lines = [] if window else [f"按了 {sight.presses} 次播放。"]
     if check:
         lines.append(f"{host_of(check)} 要求真人驗證，所以看到這裡就停了，沒有再按。")
     lines.append("找到這些，最可能的在前面：" if found else "沒有找到影片。")
@@ -732,25 +950,34 @@ def described(sight: Sight) -> str:
 
 
 def main(arguments: Sequence[str]) -> int:
-    if len(arguments) != 1 or not is_web_address(arguments[0]):
-        print("用法：python -m videocap.browser_pages 網頁的網址（http:// 或 https:// 開頭，前後加上雙引號）")
+    options = [argument for argument in arguments if argument.startswith("--")]
+    addresses = [argument for argument in arguments if not argument.startswith("--")]
+    if len(addresses) != 1 or not is_web_address(addresses[0]) or any(option not in OPTIONS for option in options):
+        print(USAGE)
         return 2
-    if not may_be_looked_at(arguments[0]):
+    address, window, detail = addresses[0], "--window" in options, "--detail" in options
+    if not may_be_looked_at(address):
         print("這個網址不用瀏覽器看：YouTube 由 App 直接下載，影片有加密（DRM）的服務不能下載。")
         return 1
-    reason = no_browser_reason()
+    reason = unavailable_reason() if window else no_browser_reason()
     if reason:
         print(reason)
         return 1
     browser = find_browser()
     assert browser is not None
-    print(f"用{browser.name}打開網頁、按下播放（不開視窗，最多等 {LOOK_SECONDS:.0f} 秒，不會下載任何東西）…")
+    if window:
+        print(f"用{browser.name}開一個視窗（最多等 {WINDOW_SECONDS / 60:.0f} 分鐘，不會下載任何東西）：請在視窗裡自己按下播放，彈出的廣告分頁會自動關掉。找到影片後視窗會自動關閉；影片開始播放了還沒關閉時，請自己關掉…", flush=True)
+    else:
+        print(f"用{browser.name}打開網頁、按下播放（不開視窗，最多等 {LOOK_SECONDS:.0f} 秒，不會下載任何東西）…", flush=True)
+    options_for_look: dict[str, Any] = {"say": lambda line: print(line, flush=True), "detail": detail, "window": window} if window or detail else {}
     try:
-        sight = look(arguments[0], browser)
+        sight = look(address, browser, **options_for_look)
     except DevToolsError as error:
         print(f"沒有順利打開這個網頁：{error}")
         return 1
-    print(described(sight))
+    print(described(sight, window))
+    if not (options or sight.leads() or sight.check()):
+        print("想知道為什麼沒有找到，請加上 --detail 再執行一次；也可以加上 --window，開一個真的視窗，自己按播放。")
     return 0 if sight.leads() else 1
 
 

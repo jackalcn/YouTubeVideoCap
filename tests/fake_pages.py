@@ -10,8 +10,11 @@ A step is a JSON object:
   embedded   the same for each page it embeds from another site, which a browser counts as one of its own
   aim        where play is and what is there, or null when there is nothing to press: a player that does not play,
              unless the step says otherwise. "gone" when the page goes elsewhere just as it is asked
+  describe   what the page tells when it is asked what it is made of: see browser_pages.DESCRIBE_SCRIPT
+  errors     what the browser has kept account of, and tells once it is asked to begin telling: each the name of an event
+             and its parameters
   popup      true: something was opened in front of the page, which takes every press until it is closed and the page is
-             brought back
+             brought back. Or the address that it was opened at
   dialog     true: the page has a dialog open, and until that is answered nothing else is, the press that opened it too
   lasts      seconds after which the next step comes by itself
   replaced   true: the browser has the embedded pages anew, and knows nothing of the sessions they had
@@ -24,7 +27,7 @@ import time
 from typing import Any
 
 
-AIM = {"x": 500, "y": 300, "playing": False, "frame": None}
+AIM = {"x": 500, "y": 300, "playing": False, "frame": None, "target": "div.play-button 80×80", "hit": "div.play-button 80×80"}
 PAGE_TARGET = "page-1"
 
 
@@ -57,11 +60,14 @@ class FakePage:
         self.pressed_at: list[float] = []
         self.lost = 0
         self.popups: list[str] = []
+        self.popup_at: dict[str, str] = {}
         self.in_front = True
         self.dialog = False
         self.told_of_dialogs = False
         self.sessions: dict[str, str] = {}
         self.contexts: list[dict[str, Any]] = []
+        # What the browser tells before its next answer.
+        self.events: list[dict[str, Any]] = []
         # At none of them yet: a browser starts with an empty page.
         self.at = -1
 
@@ -74,6 +80,7 @@ class FakePage:
         self.dialog = bool(self.step.get("dialog"))
         if self.step.get("popup"):
             self.popups.append(f"popup-{self.at}")
+            self.popup_at[self.popups[-1]] = self.step["popup"] if isinstance(self.step["popup"], str) else ""
             self.in_front = False
         if self.step.get("replaced"):
             self.sessions = {session: target for session, target in self.sessions.items() if target == PAGE_TARGET}
@@ -110,7 +117,7 @@ class FakePage:
         if method == "Target.getTargets":
             here = {"targetId": PAGE_TARGET, "type": "page", "url": self.step.get("url", self.step["page"]["address"])}
             kinds = {**{name: "page" for name in self.popups}, **{page["address"]: "iframe" for page in self.step.get("embedded", [])}}
-            return {"targetInfos": [{"targetId": "worker-1", "type": "worker"}, here, *({"targetId": name, "type": kind} for name, kind in kinds.items())]}
+            return {"targetInfos": [{"targetId": "worker-1", "type": "worker"}, here, *({"targetId": name, "type": kind, "url": self.popup_at.get(name, "")} for name, kind in kinds.items())]}
         if method == "Target.attachToTarget":
             session = f"session-{len(self.calls)}"
             self.sessions[session] = params["targetId"]
@@ -131,8 +138,13 @@ class FakePage:
             self.contexts.append(self.frames(target)[int(params["frameId"])])
             return {"executionContextId": len(self.contexts)}
         if method == "Runtime.evaluate":
-            looks = params["expression"].startswith("/* look */")
-            value = self.contexts[params["contextId"] - 1] if looks else self.step.get("aim", AIM)
+            asked = params["expression"]
+            if asked.startswith("/* look */"):
+                value = self.contexts[params["contextId"] - 1]
+            elif asked.startswith("/* describe */"):
+                value = self.step.get("describe", {})
+            else:
+                value = self.step.get("aim", AIM)
             if value == "gone":
                 raise Refused("Cannot find context with specified id")
             return {"result": {"type": "string", "value": json.dumps(value)}}
@@ -146,6 +158,9 @@ class FakePage:
             return {}
         if method == "Page.enable":
             self.told_of_dialogs = True
+            return {}
+        if method in ("Runtime.enable", "Log.enable"):
+            self.events += [{"method": name, "params": given} for name, given in self.step.get("errors", []) if name.split(".")[0] == method.split(".")[0]]
             return {}
         if method in ("Browser.setDownloadBehavior", "Storage.setCookies"):
             return {}

@@ -8,6 +8,7 @@ from __future__ import annotations
 import http.server
 import json
 import math
+import re
 import sys
 import threading
 import time
@@ -234,11 +235,16 @@ class Connection:
     def __init__(self, page: FakePage, clock: Clock) -> None:
         self.page = page
         self.clock = clock
+        self.heard: Optional[list[dict[str, Any]]] = None
 
     def call(self, method: str, params: Optional[dict[str, Any]] = None, session: str = "", timeout: Optional[float] = None) -> dict[str, Any]:
         self.clock.sleep(0.002)
         try:
-            return self.page.answer(method, params or {}, session)
+            answer = self.page.answer(method, params or {}, session)
+            if self.heard is not None:
+                self.heard += self.page.events
+            self.page.events.clear()
+            return answer
         except Silence:
             self.clock.sleep(browser_pages.ANSWER_SECONDS if timeout is None else timeout)
             raise NoAnswer(f"{method}: no answer") from None
@@ -249,14 +255,23 @@ class Connection:
 class Watched:
     """How a look at a page went that takes these steps."""
 
-    def __init__(self, clock: Clock, *steps: dict[str, Any], stop: Callable[[], bool] = lambda: False, running: Callable[[], Optional[int]] = lambda: None) -> None:
+    def __init__(
+        self,
+        clock: Clock,
+        *steps: dict[str, Any],
+        stop: Callable[[], bool] = lambda: False,
+        running: Callable[[], Optional[int]] = lambda: None,
+        say: Optional[Callable[[str], None]] = None,
+        detail: bool = False,
+        window: bool = False,
+    ) -> None:
         self.page = FakePage(list(steps), clock)
         self.sight = Sight()
         opened = OpenPage(Connection(self.page, clock))  # type: ignore[arg-type]
         opened.open(PAGE)
         self.began = clock.now
         try:
-            browser_pages.watch(opened, self.sight, SimpleNamespace(poll=running), stop)  # type: ignore[arg-type]
+            browser_pages.watch(opened, self.sight, SimpleNamespace(poll=running), stop, say, detail, window)  # type: ignore[arg-type]
         finally:
             self.seconds = clock.now - self.began
 
@@ -409,6 +424,179 @@ def test_nothing_is_downloaded_from_the_first_moment_on(clock: Clock) -> None:
     assert calls.index(("Browser.setDownloadBehavior", {"behavior": "deny"})) < calls.index(("Page.navigate", {"url": PAGE}))
 
 
+# Telling why
+
+
+def test_each_press_is_told_with_where_it_was_and_what_was_there(clock: Clock) -> None:
+    lines: list[str] = []
+    covered = {"page": told(PAGE), "aim": {**AIM, "target": "div.play-button.button 80×80", "hit": "div#gate 1262×804"}}
+    Watched(clock, BEFORE, covered, PLAYING, say=lines.append)
+    assert "  第 1 次按下播放：位置 (500, 300)，選中 div.play-button 80×80，那一點上是 div.play-button 80×80" in lines
+    assert "  第 2 次按下播放：位置 (500, 300)，選中 div.play-button.button 80×80，那一點上是 div#gate 1262×804" in lines
+    # And what the look came to, as it did.
+    assert lines[-1] == f"  目前找到：{MASTER}；{PLAYER}"
+
+
+def test_what_was_closed_what_was_answered_and_where_the_page_went_is_told_without_the_keys(clock: Clock) -> None:
+    lines: list[str] = []
+    advertisement = {"page": told("https://ads.example/offer?key=secret", video("https://ads.example/long.mp4", 900, playing=True))}
+    steps = (BEFORE, {**BEFORE, "popup": "https://ads.example/pop?key=secret"}, {**BEFORE, "dialog": True}, advertisement, BEFORE, PLAYING)
+    assert Watched(clock, *steps, say=lines.append).found == [MASTER, PLAYER]
+    assert "  關掉了 1 個彈出的分頁：https://ads.example/pop?…" in lines
+    assert "  網頁跳出了一個對話框，已經按了確定。" in lines
+    assert "  網頁被帶到別處（https://ads.example/offer?…），回到原本的網頁。" in lines
+    assert "secret" not in "\n".join(lines)
+
+
+DESCRIBED = {
+    "width": 1262,
+    "height": 804,
+    "webdriver": True,
+    "covers": [{"what": "div#gate 1262×804", "position": "fixed", "z": "99", "text": "Are you over 18? Enter"}],
+    "stage": [
+        {"depth": 0, "what": "div.responsive-player 800×450", "shown": True, "text": ""},
+        {"depth": 1, "what": "div.loader 0×0", "shown": False, "text": "loading video"},
+        {"depth": 1, "what": "div.play-button 80×80", "shown": True, "text": ""},
+    ],
+    "others": [{"what": "iframe#banner 300×250", "shown": True}, {"what": "div.mobile-player 0×0", "shown": False}],
+    "requests": ["fetch site.example/wp-admin/admin-ajax.php → 403", "script ads.example/a.js"],
+}
+DESCRIPTION = [
+    "瀏覽器的畫面 1262×804，navigator.webdriver：true",
+    "蓋在網頁上的東西（固定或浮在上面，佔畫面五分之一以上）：",
+    "  div#gate 1262×804，fixed，z-index 99，文字「Are you over 18? Enter」",
+    "選來按的播放器，裡面有：",
+    "  div.responsive-player 800×450",
+    "    div.loader 0×0（看不到），文字「loading video」",
+    "    div.play-button 80×80",
+    "沒有選的，名稱像播放器的東西和內嵌網頁：",
+    "  iframe#banner 300×250",
+    "  div.mobile-player 0×0（看不到）",
+    "網頁要過的東西（只列路徑，沒有圖片和樣式表）：",
+    "  fetch site.example/wp-admin/admin-ajax.php → 403",
+    "  script ads.example/a.js",
+]
+
+
+def test_with_detail_the_page_is_told_of_before_the_first_press(clock: Clock) -> None:
+    lines: list[str] = []
+    Watched(clock, {**BEFORE, "describe": DESCRIBED}, {**BEFORE, "describe": DESCRIBED}, PLAYING, say=lines.append, detail=True)
+    # And not again before the second.
+    assert lines[: len(DESCRIPTION) + 1] == ["── 按第一下之前，網頁的樣子 ──", *DESCRIPTION]
+    assert [line[:11] for line in lines[len(DESCRIPTION) + 1 :]] == ["  第 1 次按下播放", "  第 2 次按下播放", "  目前找到：http"[:11]]
+
+
+def test_without_detail_the_page_is_not_asked_what_it_is_made_of(clock: Clock) -> None:
+    lines: list[str] = []
+    watched = Watched(clock, {**BEFORE, "describe": DESCRIBED}, PLAYING, say=lines.append)
+    assert not any(line.startswith("──") for line in lines)
+    assert not any(str(params["expression"]).startswith("/* describe */") for params in watched.page.asked_for("Runtime.evaluate"))
+    # Nor is anything said where nobody listens.
+    assert not any(str(params["expression"]).startswith("/* describe */") for params in Watched(clock, BEFORE, PLAYING, detail=True).page.asked_for("Runtime.evaluate"))
+
+
+def test_what_cannot_be_told_of_a_page_is_no_reason_to_lose_the_look() -> None:
+    def gone() -> list[str]:
+        raise KeyError("frameTree")
+
+    lines: list[str] = []
+    browser_pages.snapshot(lines.append, "最後", gone)
+    browser_pages.snapshot(lines.append, "最後", lambda: [])
+    assert lines == ["── 最後 ──", "（網頁這時沒有回答）"] * 2
+
+
+ERRORS = [
+    ("Runtime.executionContextCreated", {"context": {"id": 1}}),
+    ("Runtime.exceptionThrown", {"exceptionDetails": {"text": "Uncaught", "url": "https://site.example/js/player.js?ver=secret", "exception": {"description": "TypeError: x is not a function\n    at decode (player.js:1:2)"}}}),
+    ("Runtime.consoleAPICalled", {"type": "error", "args": [{"type": "string", "value": "no stream at"}, {"type": "object", "description": "https://cdn.example/a?key=secret"}]}),
+    ("Runtime.consoleAPICalled", {"type": "log", "args": [{"type": "string", "value": "hello"}]}),
+    ("Log.entryAdded", {"entry": {"source": "network", "level": "error", "text": "Failed to load resource: the server responded with a status of 403 ()", "url": "https://site.example/ajax?key=secret"}}),
+    ("Log.entryAdded", {"entry": {"source": "violation", "level": "verbose", "text": "took long"}}),
+]
+TROUBLES = [
+    "  TypeError: x is not a function（https://site.example/js/player.js?…）",
+    "  no stream at https://cdn.example/a?…",
+    "  Failed to load resource: the server responded with a status of 403 ()（https://site.example/ajax?…）",
+]
+
+
+def test_the_errors_of_a_page_are_told_each_once_and_without_the_keys() -> None:
+    heard = [{"method": name, "params": given} for name, given in ERRORS]
+    assert browser_pages.told_of_troubles([*heard, *heard, {"id": 3, "result": {}}]) == TROUBLES
+    assert browser_pages.told_of_troubles([]) == ["  沒有"]
+    # No more than the last of them, and of each no more than its beginning; and one that says nothing is none.
+    many = [{"method": "Runtime.exceptionThrown", "params": {"exceptionDetails": {"text": f"{number} " + "x" * 900}}} for number in range(40)]
+    told_of = browser_pages.told_of_troubles([*many, {"method": "Runtime.exceptionThrown", "params": {}}])
+    assert len(told_of) == 15 and told_of[-1].startswith("  39 x") and all(len(line) < 210 for line in told_of)
+
+
+def test_what_a_page_made_of_itself_is_told_in_lines_a_terminal_can_take() -> None:
+    assert browser_pages.told_of_page(DESCRIBED) == DESCRIPTION
+    assert browser_pages.told_of_page(None) == [] and browser_pages.told_of_page("no") == []
+    # A page may name its elements as it likes, and tell what makes no sense.
+    odd = browser_pages.told_of_page({"width": "wide", "stage": [None, {"depth": 99, "what": "a\x1b[31m red\x07 1×1"}], "covers": ["x"], "requests": ["a\x00b"]})
+    assert odd == [
+        "瀏覽器的畫面 0×0，navigator.webdriver：false",
+        "蓋在網頁上的東西（固定或浮在上面，佔畫面五分之一以上）：沒有",
+        "選來按的播放器，裡面有：",
+        "          a [31m red  1×1（看不到）",
+        "沒有選的，名稱像播放器的東西和內嵌網頁：沒有",
+        "網頁要過的東西（只列路徑，沒有圖片和樣式表）：",
+        "  a b",
+    ]
+    assert browser_pages.told_of_page({})[2] == "選來按的播放器，裡面有：找不到像播放器的東西" and browser_pages.told_of_page({})[-1].endswith("：沒有")
+
+
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        ("https://ads.example/pop?key=secret#top", "https://ads.example/pop?…"),
+        ("https://ads.example/pop", "https://ads.example/pop"),
+        ("about:blank", "about:blank"),
+        ("blob:https://player.example/1?x=1", "blob:https://player.example/1"),
+        ("", "（沒有網址）"),
+        ("http://[not-an-address/", "（網址看不懂）"),
+        ("https://ads.example/\x1b[2Jpop", "https://ads.example/ [2Jpop"),
+    ],
+)
+def test_an_address_is_told_without_its_key_and_without_what_a_terminal_would_run(address: str, expected: str) -> None:
+    assert browser_pages.shown_address(address) == expected
+
+
+# In a window
+
+
+def test_in_a_window_play_is_left_to_whoever_is_at_it(clock: Clock) -> None:
+    lines: list[str] = []
+    # The person presses after a while: the page shows its player, which is then waited for no longer than before.
+    watched = Watched(clock, {**BEFORE, "lasts": 25.0}, {**BEFORE, "dialog": True, "lasts": 3.0}, PLAYING, say=lines.append, window=True)
+    assert watched.found == [MASTER, PLAYER] and watched.presses == 0 and watched.sight.presses == 0
+    # Not a press, and not the answer to a dialog, which is theirs; and nothing is said of either.
+    assert not watched.page.asked_for("Input.dispatchMouseEvent") and not watched.page.asked_for("Page.handleJavaScriptDialog")
+    assert lines[-1] == f"  目前找到：{MASTER}；{PLAYER}" and not any("按下播放" in line for line in lines)
+
+
+def test_in_a_window_what_is_opened_in_front_of_the_page_is_closed_all_the_same(clock: Clock) -> None:
+    watched = Watched(clock, {**BEFORE, "popup": True, "lasts": 2.0}, PLAYING, window=True)
+    assert watched.found == [MASTER, PLAYER] and not watched.page.popups
+
+
+def test_a_window_is_waited_for_as_long_as_a_person_takes(clock: Clock) -> None:
+    # A page with nothing new is no reason to stop: they may be reading it.
+    quiet = Watched(clock, {"page": told(PAGE), "aim": None}, window=True)
+    assert quiet.found == [] and browser_pages.WINDOW_SECONDS <= quiet.seconds < browser_pages.WINDOW_SECONDS + 5
+    # Nor is it gone back from the page that they went to, which is their own doing.
+    elsewhere = {"page": told("https://other-name.example/1", video("https://other-name.example/long.mp4", 900, playing=True)), "lasts": 1.0}
+    gone = Watched(clock, {**BEFORE, "lasts": 3.0}, elsewhere, window=True)
+    assert gone.opened == [PAGE] and gone.found == ["https://other-name.example/long.mp4"]
+
+
+def test_a_window_that_is_closed_ends_the_look_and_is_no_failure(clock: Clock) -> None:
+    ended = iter([None, None, 1])
+    watched = Watched(clock, BEFORE, PLAYING, running=lambda: next(ended), window=True)
+    assert watched.seconds < 3 and watched.presses == 0
+
+
 # The browser
 
 
@@ -495,6 +683,54 @@ def test_a_look_waits_for_the_one_before_it_unless_it_is_told_to_stop(quick: Non
     assert not opened
 
 
+def test_a_look_in_detail_ends_with_what_the_page_is_made_of_and_its_errors(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_browser(tmp_path, monkeypatch, steps=[{**BEFORE, "describe": DESCRIBED}, {**PLAYING, "describe": {**DESCRIBED, "covers": []}, "errors": ERRORS}])
+    lines: list[str] = []
+    sight = look(PAGE, chosen_browser(), say=lines.append, detail=True)
+    assert [lead.address for lead in sight.leads()] == [MASTER, PLAYER]
+    assert [line for line in lines if line.startswith("──")] == ["── 按第一下之前，網頁的樣子 ──", "── 最後，網頁的樣子 ──", "── 網頁自己的錯誤訊息 ──"]
+    last = lines[lines.index("── 最後，網頁的樣子 ──") :]
+    assert last[2] == "蓋在網頁上的東西（固定或浮在上面，佔畫面五分之一以上）：沒有" and last[-len(TROUBLES) :] == TROUBLES
+    # Without it there is no more to a look than what went on.
+    lines.clear()
+    look(PAGE, chosen_browser(), say=lines.append)
+    assert [line[:11] for line in lines] == ["  第 1 次按下播放", "  目前找到：http"[:11]]
+
+
+@pytest.mark.parametrize("linger", [0, 1.0], ids=["at once", "a moment after its connection"])
+def test_a_window_is_a_browser_with_a_window_that_is_not_told_how_to_introduce_itself(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linger: float) -> None:
+    arguments, calls = tmp_path / "arguments.json", tmp_path / "calls.jsonl"
+    fake_browser(tmp_path, monkeypatch, steps=[{"page": told(PAGE, loaded=False)}], argv_log=str(arguments), call_log=str(calls), exit_after=1.5, linger=linger)
+    # Closed by whoever has it, while it looks: what it saw is the look, and not a failure as that of a hidden one is.
+    sight = look(PAGE, chosen_browser(), VerifiedSession("site.example", (), "The owner's own browser"), window=True)
+    assert sight.leads() == [] and profiles_left() == []
+    given = json.loads(arguments.read_text(encoding="utf-8"))
+    assert "--headless=new" not in given and "--mute-audio" not in given and not any(argument.startswith("--user-agent") for argument in given)
+    assert "--window-size=1280,900" in given and given[-1] == "about:blank"
+    # Nor is it asked how it names itself, which is what a browser without a window is for.
+    assert "Browser.getVersion" not in [json.loads(line)[0] for line in calls.read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_window_that_cannot_open_the_page_or_does_not_answer_is_a_failure(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_browser(tmp_path, monkeypatch, steps=[{**BEFORE, "refuses": "net::ERR_NAME_NOT_RESOLVED"}])
+    with pytest.raises(DevToolsError, match="ERR_NAME_NOT_RESOLVED"):
+        look(PAGE, chosen_browser(), window=True)
+    fake_browser(tmp_path, monkeypatch, exit_at_once=True)
+    with pytest.raises(DevToolsError):
+        look(PAGE, chosen_browser(), window=True)
+
+    def unanswered(*_: Any) -> None:
+        raise NoAnswer("Target.getTargets: no answer")
+
+    # One that is still there was not closed by whoever has it.
+    fake_browser(tmp_path, monkeypatch, steps=[BEFORE])
+    monkeypatch.setattr(browser_pages, "watch", unanswered)
+    monkeypatch.setattr(browser_pages, "ended_soon", lambda process: False)
+    with pytest.raises(NoAnswer):
+        look(PAGE, chosen_browser(), window=True)
+    assert profiles_left() == []
+
+
 # Run by itself
 
 
@@ -517,6 +753,63 @@ def test_what_a_look_showed_is_told_without_the_keys_in_its_addresses(monkeypatc
     assert browser_pages.main([PAGE]) == 1
     said = capsys.readouterr().out
     assert "site.example 要求真人驗證" in said and "沒有找到影片" in said
+
+
+def test_the_command_can_say_more_and_can_open_a_window(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(verification, "known_browsers", lambda: [Browser("Chrome", Path("chrome"))])
+    monkeypatch.setattr(browser_pages, "unavailable_reason", lambda: "")
+    asked: list[Any] = []
+    monkeypatch.setattr(browser_pages, "look", lambda *arguments, **options: asked.append((arguments, options)) or Sight())
+    assert browser_pages.main([PAGE, "--detail"]) == 1
+    (arguments, options) = asked.pop()
+    assert arguments == (PAGE, Browser("Chrome", Path("chrome"))) and options["detail"] is True and options["window"] is False
+    options["say"]("a line")
+    said = capsys.readouterr().out
+    assert "不開視窗" in said and "a line" in said
+    assert browser_pages.main(["--window", PAGE]) == 1
+    options = asked.pop()[1]
+    assert options["window"] is True and options["detail"] is False and "自己按下播放" in capsys.readouterr().out
+    # Neither is asked for: nothing is said of what goes on, and a look is made as it was.
+    browser_pages.main([PAGE])
+    assert asked.pop() == ((PAGE, Browser("Chrome", Path("chrome"))), {})
+    # Nothing else is an option.
+    capsys.readouterr()
+    for arguments in ([PAGE, "--nope"], ["--window"], [PAGE, PAGE]):
+        assert browser_pages.main(arguments) == 2 and "[--detail] [--window]" in capsys.readouterr().out and not asked
+
+
+def test_a_window_is_not_opened_where_there_is_no_desktop(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(verification, "known_browsers", lambda: [Browser("Chrome", Path("chrome"))])
+    monkeypatch.setattr(browser_pages, "unavailable_reason", lambda: verification.NO_DESKTOP_MESSAGE)
+    opened: list[Any] = []
+    monkeypatch.setattr(browser_pages, "look", lambda *arguments, **options: opened.append(arguments))
+    assert browser_pages.main([PAGE, "--window"]) == 1 and verification.NO_DESKTOP_MESSAGE in capsys.readouterr().out and not opened
+    # A browser without a window needs none.
+    monkeypatch.setattr(browser_pages, "look", lambda *arguments, **options: Sight())
+    assert browser_pages.main([PAGE]) == 1 and verification.NO_DESKTOP_MESSAGE not in capsys.readouterr().out
+
+
+def test_a_look_that_found_nothing_says_how_to_find_out_why(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(verification, "known_browsers", lambda: [Browser("Chrome", Path("chrome"))])
+    monkeypatch.setattr(browser_pages, "unavailable_reason", lambda: "")
+
+    def said_of(telling: dict[str, Any], *options: str) -> str:
+        sight = Sight()
+        sight.presses = 6
+        sight.add(pages(telling)[0])
+        monkeypatch.setattr(browser_pages, "look", lambda *arguments, **more: sight)
+        browser_pages.main([PAGE, *options])
+        return capsys.readouterr().out
+
+    advice = "請加上 --detail 再執行一次"
+    said = said_of(told(PAGE))
+    assert "按了 6 次播放" in said and "沒有找到影片" in said and advice in said
+    # Not where it did, nor where a check for a person is why, nor to who has done so.
+    assert advice not in said_of(told(PAGE, video(FILE, 90))) and advice not in said_of(told(PAGE, checked=True))
+    assert advice not in said_of(told(PAGE), "--detail")
+    # Nor is it told how often play was pressed by somebody else.
+    said = said_of(told(PAGE), "--window")
+    assert advice not in said and "次播放" not in said
 
 
 def test_why_there_was_no_look_is_told(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -673,3 +966,72 @@ def test_a_real_browser_presses_the_player_and_neither_a_check_nor_a_preview(two
     check = site.add("/check", f"<title>Just a moment...</title>{STYLE}<script>window._cf_chl_opt = {{}}; onclick = () => fetch('/wrong');</script><div class=player><div class=play></div></div>")
     sight = look(check, real_browser)
     assert sight.check() == check and sight.presses == 0 and sight.leads() == [] and "/wrong" not in site.asked
+
+
+PAGE_WITH_A_GATE = """<!doctype html><title>A film</title><style>body{margin:0}.video-player{width:800px;height:450px}.responsive-player{position:relative;width:800px;height:450px}
+.loader{display:none}.play-button{position:absolute;inset:0;margin:auto;width:80px;height:80px;background:red}
+#gate{position:fixed;inset:0;z-index:99;background:#000c;color:#fff}</style>
+<div class=video-player><div class=responsive-player><div class=loader>loading video</div><div class=play-button></div></div></div>
+<div id=gate>Are you over 18? Enter</div><script>
+document.querySelector(".play-button").onclick = () => fetch("/wrong");
+document.getElementById("gate").onclick = () => fetch("/gate");
+fetch("/api/embed?key=secret");
+fetch("/refused?key=secret");
+setTimeout(() => decode("secret"));</script><iframe name=banner width=300 height=250></iframe>"""
+
+
+@pytest.mark.browser
+def test_a_real_browser_tells_where_it_pressed_and_what_covers_the_player(quick: None, two_sites: tuple[LocalPages, LocalPages], real_browser: Browser) -> None:
+    """Needs Chrome, Edge or Brave on this machine, which is run without a window: pytest -m browser."""
+    site, _ = two_sites
+    site.add("/api/embed", "{}", "application/json")
+    page = site.add("/watch", PAGE_WITH_A_GATE)
+    lines: list[str] = []
+    sight = look(page, real_browser, say=lines.append, detail=True)
+    # What covers the player took the presses, and the player had none.
+    assert sight.leads() == [] and sight.presses == browser_pages.PRESS_LIMIT and site.asked.count("/gate") == sight.presses and "/wrong" not in site.asked
+    # How big the page is depends on the browser.
+    size = re.sub(r"^瀏覽器的畫面 (\d+×\d+)，.*", r"\1", lines[1])
+    host = site.address.partition("//")[2]
+    assert f"選中 div.play-button 80×80，那一點上是 div#gate {size}" in next(line for line in lines if line.startswith("  第 1 次按下播放"))
+    expected = [
+        f"瀏覽器的畫面 {size}，navigator.webdriver：true",
+        "蓋在網頁上的東西（固定或浮在上面，佔畫面五分之一以上）：",
+        f"  div#gate {size}，fixed，z-index 99，文字「Are you over 18? Enter」",
+        "選來按的播放器，裡面有：",
+        "  div.responsive-player 800×450",
+        "    div.loader 0×0（看不到），文字「loading video」",
+        "    div.play-button 80×80",
+        "沒有選的，名稱像播放器的東西和內嵌網頁：",
+        "  div.video-player 800×450",
+        "  iframe 304×254",
+        "網頁要過的東西（只列路徑，沒有圖片和樣式表）：",
+    ]
+    for title in ("按第一下之前，網頁的樣子", "最後，網頁的樣子"):
+        begins = lines.index(f"── {title} ──") + 1
+        assert lines[begins : begins + len(expected)] == expected
+        # In the order that they were answered in, which is not always the same.
+        assert {f"  fetch {host}/api/embed", f"  fetch {host}/refused → 404"} <= set(lines[begins + len(expected) :][:3])
+    # Its own errors, from before anybody asked for them.
+    errors = lines[lines.index("── 網頁自己的錯誤訊息 ──") + 1 :]
+    assert any("ReferenceError: decode is not defined" in line for line in errors) and any("404" in line and f"{host}/refused?…" in line for line in errors)
+    assert "secret" not in "\n".join(lines) and profiles_left() == []
+
+
+@pytest.mark.browser
+def test_a_real_browser_in_a_window_is_left_to_its_owner(quick: None, two_sites: tuple[LocalPages, LocalPages], real_browser: Browser, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Needs Chrome, Edge or Brave on this machine. The browser is run without a window here, as the page plays by itself
+    where its owner would have pressed: pytest -m browser."""
+    site, _ = two_sites
+    playlist = site.add("/master.m3u8", "#EXTM3U\n", "application/vnd.apple.mpegurl")
+    monkeypatch.setattr(browser_pages, "WINDOW_ARGUMENTS", ("--headless=new", "--window-size=1280,900", "--deny-permission-prompts", "--autoplay-policy=no-user-gesture-required"))
+    page = site.add(
+        "/watch",
+        f"""<!doctype html>{STYLE}<div class=player><div class=play></div><video style="width:800px;height:450px"></video></div><script>{FEED}
+        document.querySelector(".play").onclick = () => fetch("/wrong");
+        setTimeout(() => feed(document.querySelector("video"), "{playlist}", 900), 1500);</script>""",
+    )
+    lines: list[str] = []
+    sight = look(page, real_browser, say=lines.append, window=True)
+    assert sight.leads() == [Lead(playlist, page, seconds=900, certain=True)] and sight.presses == 0 and "/wrong" not in site.asked
+    assert lines == [f"  目前找到：{site.address}/master.m3u8"] and profiles_left() == []
