@@ -58,6 +58,7 @@ from videocap.ui.context import (
     current_output_dir,
     start_as_new_visitor,
 )
+from videocap.ui.find import may_need_a_browser, render_browser_search
 from videocap.ui.verify import asks_for_a_person, render_site_verification
 
 
@@ -968,6 +969,8 @@ def render_job_result(job: Job, ctx: AppContext) -> None:
             retry = partial(retry_job, job, ctx) if job.state in (FAILED, CANCELED) else None
             # The check is passed where it was met, which a page's stream or a page it embeds may put on another site.
             render_site_verification(ctx, outcome.get("verify_url") or payload.spec.url, key=f"job_{job.id}", retry=retry)
+        elif isinstance(payload, DownloadPayload) and job.state == FAILED and any(may_need_a_browser(payload.spec.url, message) for message in outcome_errors(job)):
+            render_browser_search(ctx, payload.spec.url, key=f"job_{job.id}", go_on=partial(retry_job, job, ctx))
     elif job.error:
         st.error(escape_markdown(job.error))
 

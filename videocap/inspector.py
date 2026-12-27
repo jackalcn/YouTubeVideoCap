@@ -41,7 +41,7 @@ from videocap.options import (
     options_for_candidate,
     owner_referer,
 )
-from videocap.page_streams import StreamSearch, holds_no_video
+from videocap.page_streams import StreamSearch, found_by_browser, holds_no_video
 from videocap.sidecars import comment_rows, write_csv
 from videocap.tooling import format_bytes, format_duration, get_ffmpeg_status
 from videocap.sites import is_youtube_url, site_label
@@ -429,8 +429,9 @@ def read_link(url: str, options: DownloadOptions) -> LinkReport:
             return report
     # A page that gave nothing away, or whose own page was let through while yt-dlp's pick among what it found was
     # refused (see videocap.errors.STREAM_REFUSED): either way, the page's own scripts and iframes may know a better one.
+    # And so may a browser that found a video in it.
     if report.get("error") and not options.page_stream and options.other_sites and (
-        holds_no_video(url, [report["error"]]) or failure_kind(report["error"]) == STREAM_REFUSED
+        holds_no_video(url, [report["error"]]) or failure_kind(report["error"]) == STREAM_REFUSED or found_by_browser.of(url)
     ):
         return inspect_stream_in_page(url, options, report)
     return report

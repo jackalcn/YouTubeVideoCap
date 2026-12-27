@@ -6,6 +6,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -55,6 +56,7 @@ from videocap.ui.common import (
 )
 from videocap.ui.context import AppContext, collect_settings, current_browser, current_cookie_bytes, current_output_dir
 from videocap.ui.sidebar import render_settings_sidebar
+from videocap.ui.find import may_need_a_browser, render_browser_search
 from videocap.ui.verify import REPORT_NEXT_STEP, asks_for_a_person, render_site_verification
 from videocap.urls import DOMAIN_LIKE_RE, ParsedLinks, describe_url_counts, extract_video_id, format_timestamp, parse_links
 
@@ -298,11 +300,25 @@ def render_free_space(ctx: AppContext) -> None:
 
 
 def run_link_inspection(ctx: AppContext, urls: list[str]) -> None:
+    reports = inspected(ctx, urls)
+    if reports is not None:
+        st.session_state["last_reports"] = reports
+
+
+def inspect_again(ctx: AppContext, url: str) -> None:
+    """One link of those last inspected, whose report takes the place of the one before."""
+    reports = inspected(ctx, [url])
+    if reports:
+        st.session_state["last_reports"] = [reports[0] if report.get("url") == url else report for report in st.session_state.get("last_reports", [])]
+
+
+def inspected(ctx: AppContext, urls: list[str]) -> Optional[list[LinkReport]]:
+    """A report on each of these links, or None when they cannot be inspected, which is said then."""
     # Every link is a request from this server to the site it names.
     max_links = LOCAL_MAX_INSPECT_LINKS if ctx.trusted else CLOUD_MAX_INSPECT_LINKS
     if len(urls) > max_links:
         st.error(f"一次最多解析 {max_links} 個連結，請分批進行。")
-        return
+        return None
     settings = collect_settings()
     output_dir = str(current_output_dir(ctx))
     browser = current_browser()
@@ -311,12 +327,12 @@ def run_link_inspection(ctx: AppContext, urls: list[str]) -> None:
         problem = find_login_problem_for(urls, LoginSource(cookie_file, browser))
         if problem:
             st.error(escape_markdown(problem))
-            return
+            return None
         try:
             options = [options_from_spec(spec, ctx.limits, cookie_file=cookie_file) for spec in specs]
         except ValueError as exc:
             st.error(escape_markdown(str(exc)))
-            return
+            return None
 
         # A playlist can list more than one download fetches, so the picker offers more to choose from.
         picker_limit = PLAYLIST_PICKER_MAX_ITEMS if ctx.trusted else ctx.limits.max_playlist
@@ -341,7 +357,7 @@ def run_link_inspection(ctx: AppContext, urls: list[str]) -> None:
     # The channel tab setting may have changed the link, and the report list is matched against the input.
     for report, url in zip(reports, urls):
         report["url"] = url
-    st.session_state["last_reports"] = reports
+    return reports
 
 
 def already_downloaded_note(ctx: AppContext, report: LinkReport) -> Optional[str]:
@@ -604,6 +620,8 @@ def render_link_report(ctx: AppContext, report: LinkReport, index: int) -> None:
             if asks_for_a_person(report["error"]):
                 # The check is passed where it was met, which a page's stream or a page it embeds may put on another site.
                 render_site_verification(ctx, report.get("verify_url") or report.get("url", ""), key=f"report_{index}", next_step=REPORT_NEXT_STEP)
+            elif may_need_a_browser(report.get("url", ""), report["error"]):
+                render_browser_search(ctx, report.get("url", ""), key=f"report_{index}", go_on=partial(inspect_again, ctx, report.get("url", "")))
             return
 
         thumbnail_col, info_col = st.columns([1, 2])

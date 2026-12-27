@@ -101,6 +101,8 @@ CHECK_LIMIT = 4
 CHECK_HOST = "challenges.cloudflare.com"
 
 EMPTY_PAGE = "about:blank"
+# How the line begins that says what a look has found until then.
+FOUND_SO_FAR = "  目前找到："
 # On the browser's command line, over what launch tells it. A page that asks for the camera, or to send notifications,
 # is refused without a word, and what is played is not heard.
 HIDDEN_ARGUMENTS = (
@@ -565,7 +567,7 @@ class OpenPage:
             self.devtools.call("Storage.setCookies", {"cookies": [cookie_told_to_a_browser(cookie) for cookie in passed.live_cookies()]})
         answer = self.devtools.call("Page.navigate", {"url": url}, self.session(self.target), OPEN_SECONDS)
         if answer.get("errorText"):
-            raise DevToolsError(f"the page did not open: {answer['errorText']}")
+            raise DevToolsError(f"網頁打不開（{answer['errorText']}）")
 
     def answer_dialog(self) -> bool:
         """Says yes to a dialog of the page, if it has one open, which holds the page until somebody does: to having read
@@ -866,7 +868,7 @@ def look(
                 if not (window and ended_soon(process)):
                     raise
     except (WebSocketException, OSError) as error:
-        raise DevToolsError(f"the browser went away, or never came: {error}") from error
+        raise DevToolsError(f"瀏覽器沒有開起來，或中途關閉了（{error}）") from error
     finally:
         _looking.release()
     return sight
@@ -896,7 +898,7 @@ def watch(
         if process.poll() is not None:
             if window:
                 return
-            raise DevToolsError("the browser went away")
+            raise DevToolsError("瀏覽器中途關閉了")
         if not window and page.answer_dialog() and say:
             say("  網頁跳出了一個對話框，已經按了確定。")
         closed = page.close_others()
@@ -926,7 +928,7 @@ def watch(
         if say:
             found = [lead.address for lead in sight.leads()]
             if found and found != listed:
-                say("  目前找到：" + "；".join(shown_address(each) for each in found))
+                say(FOUND_SO_FAR + "；".join(shown_address(each) for each in found))
             listed = found
         for refused in page.hear()[0]:
             sight.refused.setdefault(refused, sight.presses)

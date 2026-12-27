@@ -81,7 +81,7 @@ from videocap.options import (
     waits_for_live,
     writes_thumbnail,
 )
-from videocap.page_streams import STREAM, PageStream, StreamSearch, holds_no_video
+from videocap.page_streams import PLAIN, STREAM, PageStream, StreamSearch, found_by_browser, holds_no_video
 from videocap.processes import end_process_tree, remove_when_released, tie_to_app, tied_popen_options
 from videocap.sidecars import release_time, set_file_times, write_comments_csv, write_live_chat_csv, write_music_tags, write_nfo
 from videocap.sites import MEDIA_SNIFF_BYTES, URL_NAMED_EXTRACTORS, host_of, is_youtube_url, media_extension_from_bytes, url_keyed_id
@@ -1391,10 +1391,13 @@ PAGE_STREAM_NOTE = "這個網頁沒有直接列出影片：串流網址取自它
 # For what was found in a page that the page embeds, or is one, with PageStream.source for where.
 EMBEDDED_STREAM_NOTE = "這個網頁沒有直接列出影片：{source}，下載時以那個內嵌網頁當來源網頁（Referer）。串流在 {host}。"
 EMBEDDED_NOTE = "這個網頁沒有直接列出影片：{source}。"
+BROWSER_STREAM_NOTE = "這個網頁的播放器要用瀏覽器打開才會出現：{source}，下載時以 {referer} 當來源網頁（Referer）。串流在 {host}。"
 
 
 def page_stream_note(candidate: PageStream) -> str:
     """The note of a download that came by a page's search: where the video was found."""
+    if candidate.by_browser and candidate.kind != PLAIN:
+        return BROWSER_STREAM_NOTE.format(source=candidate.source(), referer=host_of(candidate.referer or candidate.page_url), host=host_of(candidate.address))
     if candidate.kind != STREAM:
         return EMBEDDED_NOTE.format(source=candidate.source())
     if candidate.frame:
@@ -1406,6 +1409,7 @@ def page_stream_note(candidate: PageStream) -> str:
 STREAM_REFRESH_MESSAGE = "串流網址失效，已重新取得（第 {count} 次），接著下載。"
 STREAM_REFRESHED_NOTE = "串流網址在下載途中失效了 {count} 次，App 每次都回網頁重新取得，再接著下載。"
 STREAM_LOST = "App 回網頁重新讀取時，找不到同一個串流，無法接著下載。已下載的部分還在，稍後按「重試」會接著抓。"
+BROWSER_STREAM_LOST = "這個串流的網址有時效，已經失效了。請用下面的按鈕再用瀏覽器找一次，找到後按「重試」會接著抓，已下載的部分還在。"
 STREAM_REFRESH_LIMIT = "已重新取得 {count} 次，達到上限。已下載的部分還在，按「重試」會接著抓。"
 STREAM_REFRESH_IN_VAIN = "串流網址失效過 {count} 次；最後一次重新取得之後，沒有再收到任何資料。"
 # A stream whose playlists and fragments are served only with the token of its own address.
@@ -1472,7 +1476,7 @@ def download_candidate(
             if should_stop and should_stop():
                 result["stopped"] = True
             else:
-                reason = STREAM_LOST
+                reason = BROWSER_STREAM_LOST if candidate.by_browser else STREAM_LOST
             break
         refreshes += 1
         announce(STREAM_REFRESH_MESSAGE.format(count=refreshes))
@@ -1492,9 +1496,12 @@ def download_candidate(
 def page_without_a_video(url: str, options: DownloadOptions, outcome: DownloadOutcome) -> bool:
     """Whether the owner's link to an ordinary page came back with nothing, as yt-dlp's word that it saw no video in
     it, or with its own pick among what it saw refused (see videocap.errors.STREAM_REFUSED): either way, a look at the
-    page's own scripts and iframes may know a better one. A stream that was found this way is not searched for again."""
+    page's own scripts and iframes may know a better one. So it is with any page that a browser found a video in. A
+    stream that was found this way is not searched for again."""
     if not options.other_sites or options.page_stream or outcome["items"] or outcome["stopped"]:
         return False
+    if found_by_browser.of(url):
+        return True
     errors = outcome["errors"]
     return holds_no_video(url, errors) or any(failure_kind(error) == STREAM_REFUSED for error in errors)
 

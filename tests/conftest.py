@@ -55,6 +55,19 @@ def no_passed_checks(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def nothing_found_by_a_browser(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """What a browser found in a page is remembered for later, and so is the last search in one: no test may leave either
+    for the next."""
+    import videocap.browser_search as browser_search
+    import videocap.page_streams as page_streams
+
+    page_streams.found_by_browser.clear()
+    monkeypatch.setattr(browser_search, "_current", None)
+    yield
+    page_streams.found_by_browser.clear()
+
+
+@pytest.fixture(autouse=True)
 def no_name_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
     """A page's search looks up the names of the hosts the page leads to, to see whether one is of this machine's own
     network (videocap.page_streams.StreamSearch.inside). No test asks a real resolver: every name resolves to nothing

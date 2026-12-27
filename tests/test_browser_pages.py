@@ -451,7 +451,7 @@ def test_a_look_ends_when_it_is_told_to_or_the_browser_does(clock: Clock) -> Non
     watched = Watched(clock, BEFORE, PLAYING, stop=lambda: next(asked))
     assert watched.presses == 0 and watched.seconds < 2
     ended = iter([None, None, 1])
-    with pytest.raises(DevToolsError, match="went away"):
+    with pytest.raises(DevToolsError, match="中途關閉"):
         Watched(clock, BEFORE, PLAYING, running=lambda: next(ended))
 
 
@@ -775,7 +775,7 @@ def test_a_browser_that_does_not_open_the_page_says_so(quick: None, tmp_path: Pa
         look(PAGE, chosen_browser())
     # Closed while the page still loads.
     fake_browser(tmp_path, monkeypatch, steps=[{"page": told(PAGE, loaded=False)}], exit_after=1.5)
-    with pytest.raises(DevToolsError, match="went away|一啟動就結束"):
+    with pytest.raises(DevToolsError, match="中途關閉|一啟動就結束"):
         look(PAGE, chosen_browser())
     fake_browser(tmp_path, monkeypatch, exit_at_once=True)
     with pytest.raises(DevToolsError):
@@ -1212,3 +1212,34 @@ def test_a_real_browser_is_led_to_the_check_in_the_place_of_what_the_player_asks
     assert sight.leads() == [Lead(playlist, page + "?person", seconds=900, certain=True)] and sight.presses == 0 and sight.refusal() == ""
     assert [line[:14] for line in lines] == ["  網站在播放時要求真人驗證（"[:14], "  回到原本的網頁了，請再按一次播放。"[:14], "  目前找到：http://127"[:14]]
     assert profiles_left() == []
+
+
+@pytest.mark.browser
+def test_a_real_browser_keeps_a_page_of_the_outside_from_this_machine(
+    quick: None, two_sites: tuple[LocalPages, LocalPages], real_browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Needs Chrome, Edge or Brave on this machine, which is run without a window: pytest -m browser. The app has no guard
+    of its own for this: a page that is looked at without anybody watching is to get no further than in the owner's own
+    browser."""
+    site, inside = two_sites
+    page = site.add(
+        "/watch",
+        f"""<!doctype html><script>
+        const at = "{inside.address}";
+        fetch(at + "/fetch", {{mode: "no-cors"}}).catch(() => {{}});
+        fetch(at + "/post", {{method: "POST", mode: "no-cors", body: "x"}}).catch(() => {{}});
+        new Image().src = at + "/image.png";
+        try {{ new WebSocket(at.replace("http", "ws") + "/socket"); }} catch (error) {{}}
+        const frame = document.createElement("iframe"); frame.src = at + "/frame"; document.documentElement.append(frame);
+        fetch("/ran");</script>""",
+    )
+    # Both sites are this machine's, and so one may ask the other.
+    look(page, real_browser)
+    assert {"/fetch", "/post", "/image.png", "/frame"} <= set(inside.asked)
+    inside.asked.clear()
+    site.asked.clear()
+    # One that browsers take for a site of the outside, by a switch that they have for tests, may not.
+    port = site.address.rpartition(":")[2]
+    monkeypatch.setattr(browser_pages, "HIDDEN_ARGUMENTS", (*browser_pages.HIDDEN_ARGUMENTS, f"--ip-address-space-overrides=127.0.0.1:{port}=public"))
+    look(page, real_browser)
+    assert "/ran" in site.asked and inside.asked == []

@@ -18,6 +18,9 @@ that the embedded page's text gives away, then the pages that it embeds in turn.
 usually not written for a search engine to read the way the outer page may be, so it is read as plain text too, not
 only for a packed script.
 
+And some pages have no player at all before a browser has run them. What a browser that the owner had open the page
+found there (see videocap.browser_search) is kept in found_by_browser, and is what a search of that page tries first.
+
 A page says what it likes, so what it leads to is not followed into this machine or its own network (see
 StreamSearch.inside), and a search reads and tries no more than a fixed number of pages, for no longer than a fixed
 time."""
@@ -27,6 +30,7 @@ from __future__ import annotations
 import html
 import re
 import socket
+import threading
 import time
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -68,6 +72,8 @@ SEARCH_TOTAL_SECONDS = 90.0
 # How often a page that refuses is asked for, and how long to wait before asking a check for bots again.
 PAGE_ATTEMPTS = 2
 CHECK_PAUSE_SECONDS = 3.0
+# Of how many pages what a browser found there is kept.
+FOUND_LIMIT = 100
 TITLE_LIMIT = 150
 # The digits of the packer's codes: 0-9 and a-z as toString(36) writes them, then the capitals.
 DIGITS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -119,21 +125,26 @@ PAGE_STREAM_DETAIL = "串流取自網頁的播放器腳本"
 FRAMED_STREAM_DETAIL = "串流取自內嵌網頁（{frame}）的播放器腳本"
 FRAME_DETAIL = "影片取自內嵌網頁（{frame}）"
 PLAIN_DETAIL = "影片取自網頁內嵌的 YouTube 播放器"
+BROWSER_STREAM_DETAIL = "串流是用瀏覽器打開網頁找到的"
+BROWSER_FRAME_DETAIL = "影片取自瀏覽器打開網頁後出現的內嵌網頁（{frame}）"
 # And of a search that found something it could not read, ahead of what the run that tried it said.
 PAGE_STREAM_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它的播放器腳本裡有串流網址，但無法讀取："
 FRAMED_STREAM_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它的內嵌網頁（{frame}）的播放器腳本裡有串流網址，但無法讀取："
 FRAME_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它的內嵌網頁（{frame}）無法讀取："
 PLAIN_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它內嵌的 YouTube 影片無法讀取："
+BROWSER_FOUND_BUT_FAILED = "用瀏覽器在這個網頁找到了影片（{host}），但 App 無法讀取。找到的網址通常有時效，可以再用瀏覽器找一次。原因："
 # After a check for a person, which must come first in its message to be told for one.
 CHECK_IS_ELSEWHERE = "被要求驗證的不是你貼的網頁，是它的播放器或內嵌網頁所在的網站（{host}）。"
 TRIED_ALL = "已試過：{tried}，都沒有找到可以下載的影片。"
 # And of a page that was read, whose text gave nothing to try: no video, no player to go into, no stream in its scripts.
 # Not "this site is not supported", which is what yt-dlp's own words come to for it: the page was read. A player that a
-# script puts together once the page has loaded, or been clicked, is out of reach, since no script of a page is run.
+# script puts together once the page has loaded, or been clicked, is out of a reading's reach, since that runs no script
+# of a page: it takes a browser (see videocap.browser_search).
 NOTHING_TO_TRY = (
-    "App 讀到了這個網頁，但網頁文字裡找不到任何影片的線索：沒有影片檔、沒有可以跟進的內嵌播放器（iframe），播放器腳本裡也沒有串流網址。"
-    "如果這個網頁其實有影片，常見原因是播放器要等網頁開啟、或按下播放之後，才由腳本把它建出來；App 只讀網頁的文字、不執行網頁的腳本，所以讀不到這種播放器。"
-    "可以在瀏覽器裡按播放，用開發人員工具（F12）的 Network 頁找出 .m3u8 或 .mp4 的網址，直接貼到這裡；需要時在「進階 yt-dlp 參數」加上 --referer 和網頁的網址。"
+    "App 讀到了這個網頁，但網頁文字裡找不到任何影片的線索。常見原因是播放器要等網頁開啟、或按下播放之後，才由腳本把它建出來；"
+    "App 讀網頁時不執行網頁的腳本，所以看不到這種播放器。"
+    "在執行 App 的這台電腦上操作時，可以用下面的按鈕，讓 App 用瀏覽器打開網頁來找。"
+    "也可以自己在瀏覽器裡按播放，用開發人員工具（F12）的 Network 頁找出 .m3u8 或 .mp4 的網址，貼到這裡；需要時在「進階 yt-dlp 參數」加上 --referer 和網頁的網址。"
 )
 OUT_OF_TIME = "找影片花的時間超過上限，沒有再試其餘的。"
 OUT_OF_TIME_AFTER = "找影片花的時間超過上限，沒有再試其餘的；已試過：{tried}。"
@@ -151,7 +162,9 @@ class PageStream:
     the address again when it has stopped being served: see StreamSearch.refreshed.
 
     `pass_query` has a stream's playlists and fragments asked for with the query of `address`, as the players of
-    some sites ask, whose playlists list them without the token that the address has."""
+    some sites ask, whose playlists list them without the token that the address has.
+
+    `by_browser` says that no reading of the page led here, but a browser in which it was open: see found_by_browser."""
 
     page_url: str
     address: str
@@ -162,6 +175,7 @@ class PageStream:
     frame: str = ""
     route: tuple[str, ...] = ()
     pass_query: bool = False
+    by_browser: bool = False
 
     def headers(self) -> dict[str, str]:
         """What a browser sends with every request for the address: the document that asked for it as the Referer,
@@ -180,6 +194,8 @@ class PageStream:
         """Where the video came from, in a sentence's worth."""
         if self.kind == PLAIN:
             return PLAIN_DETAIL
+        if self.by_browser:
+            return BROWSER_FRAME_DETAIL.format(frame=host_of(self.frame)) if self.kind == FRAME else BROWSER_STREAM_DETAIL
         if not self.frame:
             return PAGE_STREAM_DETAIL
         return (FRAME_DETAIL if self.kind == FRAME else FRAMED_STREAM_DETAIL).format(frame=host_of(self.frame))
@@ -188,6 +204,8 @@ class PageStream:
         """What this candidate is called in a list of what was tried."""
         if self.kind == PLAIN:
             return "內嵌的 YouTube 播放器"
+        if self.by_browser:
+            return f"瀏覽器找到的{'內嵌網頁' if self.kind == FRAME else '串流'}（{host_of(self.address)}）"
         if self.kind == FRAME:
             return f"內嵌網頁 {host_of(self.frame)}"
         script = f"內嵌網頁 {host_of(self.frame)} 腳本" if self.frame else "網頁腳本"
@@ -197,9 +215,39 @@ class PageStream:
         """What goes ahead of the words of the run that tried this and failed."""
         if self.kind == PLAIN:
             return PLAIN_FOUND_BUT_FAILED
+        if self.by_browser:
+            return BROWSER_FOUND_BUT_FAILED.format(host=host_of(self.address))
         if not self.frame:
             return PAGE_STREAM_FOUND_BUT_FAILED
         return (FRAME_FOUND_BUT_FAILED if self.kind == FRAME else FRAMED_STREAM_FOUND_BUT_FAILED).format(frame=host_of(self.frame))
+
+
+class FoundStreams:
+    """What browsers found in pages, by the page's address: the newest FOUND_LIMIT pages. Kept in memory only, for the
+    addresses are good for a while and no longer, and shared by every download and look at a link."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streams: dict[str, tuple[PageStream, ...]] = {}
+
+    def add(self, page_url: str, streams: Iterable[PageStream]) -> None:
+        page = urldefrag(page_url).url
+        with self._lock:
+            self._streams.pop(page, None)
+            self._streams[page] = tuple(replace(stream, by_browser=True) for stream in streams)
+            for oldest in list(self._streams)[:-FOUND_LIMIT]:
+                del self._streams[oldest]
+
+    def of(self, page_url: str) -> tuple[PageStream, ...]:
+        with self._lock:
+            return self._streams.get(urldefrag(page_url).url, ())
+
+    def clear(self) -> None:
+        with self._lock:
+            self._streams.clear()
+
+
+found_by_browser = FoundStreams()
 
 
 def same_place(address: str, other: str) -> bool:
@@ -512,8 +560,9 @@ class StreamSearch:
     """One search of the page at an address for its video, for the run that found nothing in the page.
 
     candidates() hands out one thing to try at a time, the likeliest first, and reads on only when it is asked for the
-    next: the caller tries each, stops at the first that works, and tells failed() of each that did not. What the
-    page's own packed scripts give away comes first, and is all there is when there is any. Otherwise each <iframe>
+    next: the caller tries each, stops at the first that works, and tells failed() of each that did not. What a browser
+    found in the page is what its player really asked for, and comes before anything else. Then what the page's own
+    packed scripts give away, which is all there is when there is any. Otherwise each <iframe>
     of the page in turn: its own address, for yt-dlp to read; then, from its text, the streams that its scripts give
     away; then the same for the iframes it holds, IFRAME_DEPTH deep.
 
@@ -622,7 +671,13 @@ class StreamSearch:
 
     def candidates(self) -> Iterator[PageStream]:
         """What to try, one at a time. Nothing is read for a candidate before the one ahead of it was tried."""
+        found = [stream for stream in found_by_browser.of(self.url) if not self.leads_inside(stream.address, self.url)]
         page = self.read(self.url)
+        for stream in found:
+            if not self.may_hand():
+                return
+            title, thumbnail = (page_title(page.text), page_thumbnail(page.text, self.url)) if page else ("", "")
+            yield self.handing(replace(stream, title=title or stream.title, thumbnail=thumbnail))
         if page is None:
             return
         self.page_read = True
@@ -667,10 +722,14 @@ class StreamSearch:
         """The same candidate with the address that the page gives it now, for one whose address stopped being served:
         a site may sign a stream's address for a short while only, and its own player then asks for a new one. The
         way that led to the candidate is gone again, each document read afresh, and what is at the same place as
-        before, whatever comes after its "?", is the candidate. None when the way no longer leads to it, when the job
-        was stopped, and for a link tried as one pasted by itself, which has no page behind it."""
+        before, whatever comes after its "?", is the candidate. No reading leads back to one that a browser found: that is
+        what a browser found there since, if its owner had it look once more. None when the way no longer leads to it,
+        when the job was stopped, and for a link tried as one pasted by itself, which has no page behind it."""
         if stream.kind == PLAIN or self.should_stop():
             return None
+        if stream.by_browser:
+            newer = (found for found in found_by_browser.of(self.url) if same_place(found.address, stream.address) and found.address != stream.address)
+            return next((replace(found, title=stream.title, thumbnail=stream.thumbnail, pass_query=stream.pass_query) for found in newer), None)
         page = self.read(self.url, again=True)
         if page is None:
             return None
@@ -703,14 +762,18 @@ class StreamSearch:
             self.checks.append(Failure(error, verify_url or stream.address, tried))
 
     def failure(self, page_error: str) -> Failure:
-        """What a search that found nothing is told as, given what the page's own run said. A check for a person comes
-        before anything else: it is what the person can do something about, and a later candidate that merely held
-        no video says nothing against it. Then a stream that was found and could not be read, then an embedded page
+        """What a search that found nothing is told as, given what the page's own run said. That what a browser found
+        could not be read comes before anything else: it is what the page's player plays, and may be found anew. Then a
+        check for a person: it is what the person can do something about, and a later candidate that merely held no
+        video says nothing against it. Then a stream that was found and could not be read, then an embedded page
         that refused. When every candidate simply held nothing, the page's own words stand, with what was tried; and
         when a page that was read gave nothing to try, with what that comes to (NOTHING_TO_TRY). A page that was not
         read at all has only its own words: nothing is known of what is in it."""
         tried_names = "、".join(dict.fromkeys(stream.name() for stream in self.handed))
-        if self.checks:
+        by_browser = next((tried for tried in self.tried if tried.stream.by_browser and tried.stream.kind != PLAIN), None)
+        if by_browser:
+            chosen = Failure(f"{by_browser.stream.found_but_failed()}{by_browser.error}", by_browser.verify_url, by_browser)
+        elif self.checks:
             chosen = self.checks[0]
             host = host_of(chosen.verify_url)
             if host != host_of(self.url):
