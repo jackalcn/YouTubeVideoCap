@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+import videocap.processes as processes
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Starts a long-running program the way the app starts ffmpeg, prints both process ids, and waits to be killed.
 APP_STANDIN = """
@@ -180,3 +183,21 @@ def test_ending_a_process_also_ends_what_it_started(tmp_path: Path) -> None:
     finally:
         if launcher.poll() is None:
             launcher.kill()
+
+
+@pytest.mark.parametrize("kind, expected", [(0, False), (1, False), (2, True), (3, False)], ids=["not told", "all alike", "as administrator", "as usual"])
+def test_an_app_started_as_administrator_is_told_from_any_other(monkeypatch: pytest.MonkeyPatch, kind: int, expected: bool) -> None:
+    monkeypatch.setattr(processes, "_token_elevation_type", lambda: kind)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert processes.runs_as_administrator() is expected
+    # Nobody is asked on any other system.
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert processes.runs_as_administrator() is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows alone has this")
+def test_windows_says_how_the_app_was_started() -> None:
+    kind = processes._token_elevation_type()
+    administrator = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    # Where every program of the user has the same rights, these may be an administrator's or not.
+    assert kind == 1 or (kind, administrator) in ((2, True), (3, False))

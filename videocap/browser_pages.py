@@ -38,7 +38,6 @@ from urllib.parse import urldefrag, urlsplit
 from videocap.sites import host_of, link_kind
 from videocap.tooling import format_duration
 from videocap.verification import (
-    NO_BROWSER_MESSAGE,
     PROFILE_DIR_PREFIX,
     Browser,
     DevTools,
@@ -50,6 +49,7 @@ from videocap.verification import (
     close_browser,
     find_browser,
     launch,
+    no_browser_reason,
     read_endpoint,
     remove_stale_profiles,
 )
@@ -727,16 +727,18 @@ def described(sight: Sight) -> str:
 
 
 def main(arguments: Sequence[str]) -> int:
-    browser = find_browser()
     if len(arguments) != 1 or not is_web_address(arguments[0]):
         print("用法：python -m videocap.browser_pages 網頁的網址（http:// 或 https:// 開頭，前後加上雙引號）")
         return 2
     if not may_be_looked_at(arguments[0]):
         print("這個網址不用瀏覽器看：YouTube 由 App 直接下載，影片有加密（DRM）的服務不能下載。")
         return 1
-    if browser is None:
-        print(NO_BROWSER_MESSAGE)
+    reason = no_browser_reason()
+    if reason:
+        print(reason)
         return 1
+    browser = find_browser()
+    assert browser is not None
     print(f"用{browser.name}打開網頁、按下播放（不開視窗，最多等 {LOOK_SECONDS:.0f} 秒，不會下載任何東西）…")
     try:
         sight = look(arguments[0], browser)

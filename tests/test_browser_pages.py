@@ -438,7 +438,7 @@ def test_a_browser_that_does_not_open_the_page_says_so(quick: None, tmp_path: Pa
         look(PAGE, chosen_browser())
     # Closed while the page still loads.
     fake_browser(tmp_path, monkeypatch, steps=[{"page": told(PAGE, loaded=False)}], exit_after=1.5)
-    with pytest.raises(DevToolsError, match="went away|ended as it started"):
+    with pytest.raises(DevToolsError, match="went away|一啟動就結束"):
         look(PAGE, chosen_browser())
     fake_browser(tmp_path, monkeypatch, exit_at_once=True)
     with pytest.raises(DevToolsError):
@@ -475,7 +475,7 @@ def test_what_a_look_showed_is_told_without_the_keys_in_its_addresses(monkeypatc
     for document in pages(told(PAGE), CAM, embedded(PLAYER, video(FED, 7200), video(FILE), asked=[MASTER + "?key=secret"])):
         sight.add(document)
     asked: list[Any] = []
-    monkeypatch.setattr(browser_pages, "find_browser", lambda: Browser("Chrome", Path("chrome")))
+    monkeypatch.setattr(verification, "known_browsers", lambda: [Browser("Chrome", Path("chrome"))])
     monkeypatch.setattr(browser_pages, "look", lambda *arguments: asked.append(arguments) or sight)
     assert browser_pages.main([PAGE]) == 0 and asked == [(PAGE, Browser("Chrome", Path("chrome")))]
     said = capsys.readouterr().out
@@ -491,9 +491,13 @@ def test_what_a_look_showed_is_told_without_the_keys_in_its_addresses(monkeypatc
 
 
 def test_why_there_was_no_look_is_told(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setattr(browser_pages, "find_browser", lambda: None)
+    monkeypatch.setattr(verification, "known_browsers", lambda: [])
     assert browser_pages.main([PAGE]) == 1 and verification.NO_BROWSER_MESSAGE in capsys.readouterr().out
-    monkeypatch.setattr(browser_pages, "find_browser", lambda: Browser("Chrome", Path("not-there.exe")))
+    monkeypatch.setattr(verification, "known_browsers", lambda: [Browser("Chrome", Path("not-there.exe"))])
+    # A browser is not even started then.
+    with monkeypatch.context() as run_so:
+        run_so.setattr(verification, "runs_as_administrator", lambda: True)
+        assert browser_pages.main([PAGE]) == 1 and capsys.readouterr().out == f"{verification.ADMINISTRATOR_MESSAGE}\n"
     monkeypatch.setattr(browser_pages, "_agents", {})
     for arguments, code, expected in (
         ([], 2, "用法"),

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from videocap.processes import end_process_tree, remove_when_released, start_tied_process
+from videocap.processes import end_process_tree, remove_when_released, runs_as_administrator, start_tied_process
 from videocap.sites import host_of, is_media_link
 
 
@@ -90,6 +90,10 @@ HINTS_SCRIPT = (
     "{brands: navigator.userAgentData.brands, mobile: navigator.userAgentData.mobile, platform: navigator.userAgentData.platform} : null)"
 )
 NO_BROWSER_MESSAGE = "這台電腦找不到 Chrome、Edge 或 Brave，請先安裝其中一個（也可以用環境變數 VIDEOCAP_BROWSER 指定瀏覽器的程式）。"
+ADMINISTRATOR_MESSAGE = (
+    "現在是以系統管理員身分執行，開不了瀏覽器：Chrome 這類瀏覽器會自己改用一般權限重新啟動，App 就接不上。"
+    "請關掉後用一般方式重新開啟，不要選「以系統管理員身分執行」。"
+)
 NO_DESKTOP_MESSAGE = "這台電腦沒有桌面畫面，開不了瀏覽器視窗。"
 NO_WEBSOCKETS_MESSAGE = "缺少 websockets 套件，請執行：python -m pip install \"yt-dlp[default]\""
 BUSY_MESSAGE = "已經有一個驗證視窗開著，請先完成或取消它。"
@@ -139,17 +143,27 @@ def find_browser() -> Optional[Browser]:
     return next(iter(known_browsers()), None)
 
 
-def unavailable_reason() -> str:
-    """Why no window can be opened on this machine, or "" when one can."""
+def no_browser_reason() -> str:
+    """Why no browser can be opened on this machine, not even one without a window, or "" when one can."""
     if find_browser() is None:
         return NO_BROWSER_MESSAGE
-    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return NO_DESKTOP_MESSAGE
+    # A browser that is given an administrator's rights starts itself once more with its user's own, and ends. The app
+    # has no hold on the one that goes on, and that one has no access to the profile, which an administrator made.
+    if runs_as_administrator():
+        return ADMINISTRATOR_MESSAGE
     try:
         import websockets.sync.client  # noqa: F401
     except ImportError:
         return NO_WEBSOCKETS_MESSAGE
     return ""
+
+
+def unavailable_reason() -> str:
+    """Why no window can be opened on this machine, or "" when one can."""
+    has_desktop = not sys.platform.startswith("linux") or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    if not has_desktop and find_browser() is not None:
+        return NO_DESKTOP_MESSAGE
+    return no_browser_reason()
 
 
 @dataclass(frozen=True)
@@ -374,8 +388,9 @@ def read_endpoint(profile: Path, process: subprocess.Popen[Any], timeout: float 
     """The address of the browser's debugging connection, which it writes in its profile once it listens."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise DevToolsError("the browser ended as it started")
+        code = process.poll()
+        if code is not None:
+            raise DevToolsError(f"瀏覽器一啟動就結束了（代碼 {code}），請再試一次。")
         try:
             lines = (profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -383,7 +398,7 @@ def read_endpoint(profile: Path, process: subprocess.Popen[Any], timeout: float 
         if len(lines) >= 2 and lines[0].strip().isdigit():
             return f"ws://127.0.0.1:{lines[0].strip()}{lines[1].strip()}"
         time.sleep(0.1)
-    raise DevToolsError("the browser did not open its debugging connection")
+    raise DevToolsError(f"瀏覽器啟動了，但 {timeout:.0f} 秒內沒有回應，請再試一次。")
 
 
 def close_browser(process: Optional[subprocess.Popen[Any]], devtools: Optional[DevTools], profile: Path) -> None:

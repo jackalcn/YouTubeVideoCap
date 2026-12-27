@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -191,8 +192,26 @@ def test_a_machine_with_no_desktop_opens_no_window(monkeypatch: pytest.MonkeyPat
     for name in ("DISPLAY", "WAYLAND_DISPLAY"):
         monkeypatch.delenv(name, raising=False)
     assert verification.unavailable_reason() == verification.NO_DESKTOP_MESSAGE
+    # A browser without a window needs none.
+    assert verification.no_browser_reason() == ""
+    # Nor is it a desktop that is missing first where there is no browser either.
+    with monkeypatch.context() as without_one:
+        without_one.setattr(verification, "known_browsers", lambda: [])
+        assert verification.unavailable_reason() == verification.NO_BROWSER_MESSAGE
     monkeypatch.setenv("DISPLAY", ":0")
     assert verification.unavailable_reason() == ""
+
+
+def test_an_app_run_as_administrator_opens_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[Any] = []
+    monkeypatch.setattr(verification, "known_browsers", lambda: [verification.Browser("Chrome", Path("chrome"))])
+    monkeypatch.setattr(verification, "launch", lambda *args: opened.append(args))
+    monkeypatch.setattr(verification, "runs_as_administrator", lambda: True)
+    monkeypatch.setenv("DISPLAY", ":0")
+    assert verification.unavailable_reason() == verification.no_browser_reason() == verification.ADMINISTRATOR_MESSAGE
+    with pytest.raises(VerificationUnavailable, match="以系統管理員身分執行"):
+        verification.start_window(PAGE)
+    assert not opened
 
 
 def test_the_owners_choice_of_browser_comes_first_and_chrome_before_edge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -370,7 +389,18 @@ def test_a_window_gives_up_after_the_wait(tmp_path: Path, monkeypatch: pytest.Mo
 def test_a_browser_that_cannot_start_is_a_failure_that_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_browser(tmp_path, monkeypatch, exit_at_once=True)
     final = ended(verification.start_window(PAGE))
-    assert final.state == verification.FAILED and "沒有順利開啟" in final.message and profiles_left() == []
+    # How it ended is told too, which is all there is to go by.
+    assert final.state == verification.FAILED and "沒有順利開啟：瀏覽器一啟動就結束了（代碼 3）" in final.message and profiles_left() == []
+
+
+def test_a_browser_that_does_not_answer_is_not_waited_for_without_end(tmp_path: Path) -> None:
+    program = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with pytest.raises(verification.DevToolsError, match="沒有回應"):
+            verification.read_endpoint(tmp_path, program, timeout=0.3)
+    finally:
+        program.kill()
+        program.wait()
 
 
 def test_only_one_window_is_open_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

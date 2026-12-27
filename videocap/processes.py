@@ -20,6 +20,11 @@ JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
+# Windows, from winnt.h: the rights the app runs with, the question whether its user has them all the time, and the
+# answer that says that they were given to it alone, for being started "as administrator".
+CURRENT_PROCESS_TOKEN = -4
+TOKEN_ELEVATION_TYPE_CLASS = 18
+TOKEN_ELEVATION_TYPE_FULL = 2
 # Linux, from <linux/prctl.h>.
 PR_SET_PDEATHSIG = 1
 
@@ -51,6 +56,21 @@ def tie_to_app(process: subprocess.Popen[Any]) -> None:
     """The part of tying a process that can only happen after it has started; started with tied_popen_options."""
     if sys.platform == "win32":
         _add_to_app_job(process.pid)
+
+
+def runs_as_administrator() -> bool:
+    """Whether the app was started "as administrator" on Windows, and so has rights that its user's other programs do
+    not have. Not so where they all have them, as with User Account Control turned off."""
+    return sys.platform == "win32" and _token_elevation_type() == TOKEN_ELEVATION_TYPE_FULL
+
+
+def _token_elevation_type() -> int:
+    """What Windows says of it, or 0 when it does not say."""
+    advapi32 = ctypes.WinDLL("advapi32")  # type: ignore[attr-defined]
+    advapi32.GetTokenInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    kind, size = ctypes.c_uint32(), ctypes.c_uint32()
+    told = advapi32.GetTokenInformation(CURRENT_PROCESS_TOKEN, TOKEN_ELEVATION_TYPE_CLASS, ctypes.byref(kind), ctypes.sizeof(kind), ctypes.byref(size))
+    return kind.value if told else 0
 
 
 def _parent_death_signal(parent_pid: int) -> Optional[Callable[[], None]]:
