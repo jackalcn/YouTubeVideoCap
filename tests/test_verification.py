@@ -322,6 +322,9 @@ def test_the_window_goes_the_way_the_apps_own_requests_go(tmp_path: Path, monkey
     # Through the same proxy, without its login on a command line, and the page is what the browser is given last.
     assert "--proxy-server=socks5://proxy.example:1080" in arguments and not any("secret" in argument for argument in arguments)
     assert arguments[-1] == PAGE and any(argument.startswith("--user-data-dir=") for argument in arguments)
+    # It is a person who uses the window, and so the browser is not left to pick its port, which would have it declare to
+    # every page that a program runs it. A site that asks for a person would ask for ever.
+    assert int(next(argument.partition("=")[2] for argument in arguments if argument.startswith("--remote-debugging-port="))) > 0
     # Without one, the browser's own settings stay.
     ended(verification.start_window(PAGE))
     assert not any(argument.startswith("--proxy-server") for argument in json.loads(log.read_text(encoding="utf-8")))

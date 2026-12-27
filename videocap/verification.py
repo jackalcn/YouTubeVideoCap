@@ -579,8 +579,9 @@ class VerificationWindow:
         process: Optional[subprocess.Popen[Any]] = None
         devtools: Optional[DevTools] = None
         try:
-            process = launch(self.browser, self.address, profile, self.proxy)
-            devtools = DevTools(read_endpoint(profile, process))
+            port = free_port()
+            process = launch(self.browser, self.address, profile, self.proxy, port=port)
+            devtools = DevTools(read_endpoint(profile, process, port=port))
             with self._lock:
                 self._deadline = time.monotonic() + WAIT_SECONDS
             self._set(WAITING, f"請在剛開啟的{self.browser.name}視窗裡通過驗證（例如勾選「我不是機器人」）。通過後這裡會自動偵測，視窗也會自動關閉。")
