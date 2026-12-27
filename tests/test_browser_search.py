@@ -19,12 +19,12 @@ from fake_pages import told, video
 from offline_web import LocalSite, new_site_fixture, web_media_fixture  # noqa: F401
 from offline_youtube import duration_of
 from test_browser_pages import BEFORE, FED, FILE, MASTER, PAGE, PLAYER, PLAYING, embedded, pages, quick_fixture  # noqa: F401
-from test_page_streams import NO_VIDEO, all_failing, download, inspect, pair, searching
+from test_page_streams import NO_VIDEO, all_failing, download, inspect, owner_options, pair, searching
 from test_stream_refresh import download as download_without_pauses, no_pause_before_a_retry  # noqa: F401
-from test_verification import fake_browser, profiles_left
+from test_verification import fake_browser, passed, profiles_left
 from videocap.browser_pages import Sight
 from videocap.browser_search import SearchUnavailable, start_search, streams_of
-from videocap.downloader import BROWSER_STREAM_LOST, BROWSER_STREAM_NOTE
+from videocap.downloader import BROWSER_STREAM_LOST, BROWSER_STREAM_NOTE, empty_outcome, page_without_a_video
 from videocap.errors import HTTP_403, STREAM_EXPIRED, failure_kind, humanize_human_check, humanize_ytdlp_error
 from videocap.page_streams import BROWSER_FOUND_BUT_FAILED, BROWSER_STREAM_DETAIL, FOUND_LIMIT, FRAME, PLAIN, STREAM, FoundStreams, PageStream, found_by_browser
 from videocap.verification import Browser, DevToolsError
@@ -165,6 +165,9 @@ def test_a_page_that_refuses_the_app_is_downloaded_from_what_a_browser_found(new
     found_by_browser.add(url, [PageStream(url, stream, "Seen in the browser")])
     report = inspect(url, tmp_path)
     assert report["error"] == "" and report["title"] == "Seen in the browser" and report["url"] == url
+    # Nor does a download end with the page's refusal, which is no word on a page where a browser found nothing.
+    outcome = {**empty_outcome(), "errors": [inspect(site.url("forbidden/other.html"), tmp_path)["error"]]}
+    assert page_without_a_video(url, owner_options(url, tmp_path), outcome) and not page_without_a_video(site.url("forbidden/other.html"), owner_options(url, tmp_path), outcome)
 
 
 @needs_ffmpeg
@@ -222,6 +225,13 @@ def test_a_search_that_finds_the_video_hands_it_to_every_later_search_of_the_pag
     assert (asked["url"], asked["browser"], asked["window"], asked["proxy"], asked["passed"]) == (PAGE, CHROME, window, "socks5://proxy.example:1080", None)
     # Only in a window is there anybody to be told what goes on.
     assert (asked["say"] is not None) is window
+
+
+def test_a_browser_that_looks_for_the_video_has_what_a_check_that_was_passed_gave(monkeypatch: pytest.MonkeyPatch, ready: None) -> None:
+    session = passed("site.example")
+    verification.verified_sites.add(session)
+    _, asked = looked(monkeypatch, sight_of(told(PAGE)))
+    assert asked["passed"] is session
 
 
 @pytest.mark.parametrize(

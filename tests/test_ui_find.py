@@ -188,14 +188,34 @@ def test_a_search_that_cannot_be_started_says_why_after_the_press(monkeypatch: p
     assert verification.NO_DESKTOP_MESSAGE in texts(app.warning) and STARTED_KEY not in app.session_state and find.NOTICE_KEY not in app.session_state
 
 
-def test_a_viewer_away_from_the_machine_is_told_to_come_to_it_and_a_visitor_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_viewer_away_from_the_machine_is_told_to_come_to_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(context, "is_local_request", lambda *args: False)
     app = download_page(report(NOTHING))
     assert AWAY_FROM_THE_MACHINE in texts(app.caption) and not BOTH & set(labels(app))
-    monkeypatch.setenv("VIDEOCAP_MODE", "cloud")
-    monkeypatch.delenv("VIDEOCAP_TRUST_REMOTE", raising=False)
-    app = download_page(report(NOTHING))
-    assert AWAY_FROM_THE_MACHINE not in texts(app.caption) and not BOTH & set(labels(app))
+
+
+def visitors_script(trusted: bool) -> None:
+    """The buttons by themselves: a visitor's page has no failure of another site's link to show them under."""
+    from dataclasses import replace
+
+    from videocap.ui.context import build_context, init_session_state
+    from videocap.ui.find import render_browser_search
+
+    ctx = build_context()
+    init_session_state(ctx)
+    render_browser_search(replace(ctx, trusted=trusted), "https://site.example/watch/1", "x", lambda: None)
+
+
+def test_a_visitor_is_offered_nothing_and_told_nothing() -> None:
+    def shown(trusted: bool) -> AppTest:
+        app = AppTest.from_function(visitors_script, kwargs={"trusted": trusted}, default_timeout=30)
+        app.run()
+        assert not app.exception, app.exception
+        return app
+
+    assert labels(shown(True)) == [WINDOW_LABEL, HIDDEN_LABEL]
+    app = shown(False)
+    assert labels(app) == [] and texts(app.caption, app.warning, app.info, app.success) == ""
 
 
 def test_a_job_that_did_not_fail_has_no_such_button() -> None:
