@@ -154,6 +154,35 @@ def test_the_pages_own_video_comes_first_and_what_surrounds_it_not_at_all() -> N
     assert found == [Lead(MASTER, PLAYER, seconds=7200, certain=True), Lead(PLAYER, AROUND, True, 7200), Lead(LOW, PLAYER, seconds=7200, certain=True)]
 
 
+@pytest.mark.parametrize(
+    ("shown", "small_frame", "expected"),
+    [
+        pytest.param(Video("a", 0, 728, 90), False, True, id="a banner of no known length"),
+        pytest.param(Video("a", 0, 0, 0), True, True, id="a video that has no box yet, in a corner"),
+        pytest.param(Video("a", 0, 0, 0), False, False, id="a video that has no box yet"),
+        pytest.param(Video("a", 0, 800, 450), False, False, id="a video that is not known yet, where a player is"),
+        pytest.param(Video("a", 900, 300, 250), True, False, id="a long one, however little room"),
+        pytest.param(Video("a", 20, 800, 450), True, True, id="a short one in a corner"),
+        pytest.param(Video("a", 20, 800, 450, looped=True, muted=True), False, True, id="a preview"),
+        pytest.param(Video("a", 0, 800, 450, looped=True, muted=True), False, False, id="a looped one that is not known yet"),
+        pytest.param(Video("a", math.inf, 800, 450, looped=True, muted=True), False, False, id="a live one, though it is looped"),
+    ],
+)
+def test_a_video_in_passing_is_told_by_its_room_and_its_length(shown: Video, small_frame: bool, expected: bool) -> None:
+    assert browser_pages.in_passing(shown, small_frame) is expected
+
+
+def test_a_banner_whose_video_has_no_known_length_is_no_lead() -> None:
+    """What a real page showed after six presses: its own part had no video, and only advertisements were left."""
+    banner = embedded("https://ads.example/banner_728x90.html", video("https://ads.example/728x90/1.mp4", 0, (728, 90)), size=(728, 90))
+    boxless = embedded("https://ads.example/banner_468x60.html", video("https://ads.example/468x60.mp4", 0, (0, 0)), size=(468, 60))
+    clip = embedded("https://ads.example/banner_300x250.html", video("https://ads.example/300x250.mp4", 6, SMALL), size=SMALL)
+    widget = embedded("https://ads.example/widgets/v4/Universal", size=(312, 150))
+    assert leads(pages(told(PAGE, size=(1262, 804)), banner, boxless, clip, widget)) == []
+    # A stream that a corner asked for goes with its video, as an advertisement's does; the page's own is not hurt by them.
+    assert [lead.address for lead in leads(pages(told(PAGE, video(FILE, 90)), banner, boxless))] == [FILE]
+
+
 VIMEO = "https://player.vimeo.com/video/76979871"
 
 

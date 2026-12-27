@@ -373,12 +373,16 @@ def is_long(video: Video) -> bool:
     return LONG_SECONDS <= video.seconds < math.inf
 
 
-def in_passing(video: Video) -> bool:
+def in_passing(video: Video, small_frame: bool = False) -> bool:
     """Whether a video is only there beside what the page is for: a preview or a moving background, short and played
-    over and over without a sound; or an advertisement, short or live, in less room than a player has."""
-    if not video.seconds or is_long(video):
+    over and over without a sound; or an advertisement in less room than a player has, whether it is short, or live, or
+    of a length that is not known, as that of a banner's is which nobody waits to see the end of. `small_frame` says
+    that the page it is in is such a corner too, whatever room the video itself was seen to have."""
+    if is_long(video):
         return False
-    return is_small(video) or (video.looped and video.muted and video.seconds < LONG_SECONDS)
+    if is_small(video) or small_frame:
+        return True
+    return bool(video.seconds) and video.looped and video.muted and video.seconds < LONG_SECONDS
 
 
 LONG, UNKNOWN, DOUBTFUL, SHORT = range(4)
@@ -411,13 +415,14 @@ def leads(documents: Iterable[Document]) -> list[Lead]:
         ranked.append(((later, rank, order, -seconds), lead))
 
     for document in documents:
-        players = sorted((video for video in document.videos if not in_passing(video)), key=lambda video: (rank_of(video), -video.seconds))
-        if document.embedded and is_small(document) and document.videos and not players:
+        small_frame = document.embedded and is_small(document)
+        players = sorted((video for video in document.videos if not in_passing(video, small_frame)), key=lambda video: (rank_of(video), -video.seconds))
+        if small_frame and document.videos and not players:
             # An advertisement's own page, and so its stream too.
             continue
         main = players[0] if players else None
         rank = rank_of(main) if main else UNKNOWN
-        if document.embedded and is_small(document):
+        if small_frame:
             rank = max(rank, DOUBTFUL)
         # A video whose source is a playlist names the stream's own; one that a script feeds has none to name.
         streams = dict.fromkeys([*(video.source for video in players if is_playlist(video.source)), *document.playlists])
