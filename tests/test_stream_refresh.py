@@ -24,6 +24,7 @@ from videocap.downloader import (
     STREAM_REFRESH_LIMIT,
     STREAM_REFRESH_MESSAGE,
     STREAM_REFRESHED_NOTE,
+    FragmentsKeepFailing,
     StreamAddressExpired,
     YtDlpLogCollector,
     refused_as_a_program,
@@ -258,6 +259,47 @@ def test_a_stream_that_its_page_no_longer_leads_to_is_said_to_be_lost(new_site: 
     assert outcome["items"] == [] and not outcome["stopped"] and failure_kind(error) == STREAM_EXPIRED and error.endswith(STREAM_LOST)
     # What came in is kept, for a later try to go on from.
     assert any(Path(path).exists() for path in outcome["partial_paths"])
+
+
+def test_a_download_taken_up_again_later_is_whole_and_not_what_there_was_of_it(new_site: NewSite, tmp_path: Path) -> None:
+    page_site, player_site = new_site(), new_site()
+    # Three fragments with the first address and none with the next; and later, with another, as many as there are.
+    url = page_site.add_iframe_page("watch.html", signed_player(player_site, 3, 0, 0, 100, fragments=6))
+    outcome = download(url, tmp_path)
+    assert outcome["items"] == [] and any(Path(path).exists() for path in outcome["partial_paths"])
+    before = len(player_site.requests)
+    outcome = download(url, tmp_path)
+    # Asked for without the token first, which gets none of the three that are left. That is not the end of the stream.
+    assert outcome["errors"] == [] and duration_of(Path(outcome["items"][0]["path"])) == pytest.approx(6, abs=0.5)
+    came = [request for request in player_site.requests[before:] if ".ts?" in request]
+    assert [request.split("/")[-1].split("?")[0] for request in came] == ["index3.ts", "index4.ts", "index5.ts"]
+
+
+def test_an_unfinished_stream_of_which_nothing_more_comes_stays_unfinished() -> None:
+    def told_of(*lines: str, total: int = 6) -> YtDlpLogCollector:
+        logger = YtDlpLogCollector()
+        for line in (f"[hlsnative] Total fragments: {total}", "[download] Destination: a.mp4", *lines):
+            if line == "data":
+                logger.data_arrived(1000)
+            else:
+                logger.debug(line)
+        return logger
+
+    def given_up(number: int) -> str:
+        return f"[download] fragment not found; Skipping fragment {number} ..."
+
+    # An unfinished file, of which the last two were left and neither came.
+    with pytest.raises(FragmentsKeepFailing):
+        told_of(given_up(5), given_up(6))
+    # One of them did, or came before; or there are more to come.
+    told_of(given_up(5), "data")
+    told_of("data", given_up(6))
+    told_of(given_up(4), given_up(5))
+    # A new file of which nothing comes is empty, which yt-dlp says itself.
+    told_of(*map(given_up, range(1, 7)))
+    # And each file of a run by itself: the sound of a video whose picture came.
+    with pytest.raises(FragmentsKeepFailing):
+        told_of("data", "[hlsnative] Total fragments: 4 (not including 1 ad)", given_up(4))
 
 
 def test_a_job_stopped_as_its_address_runs_out_asks_for_nothing_more(new_site: NewSite, tmp_path: Path) -> None:

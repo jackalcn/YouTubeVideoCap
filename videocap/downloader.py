@@ -204,7 +204,9 @@ DOWNLOAD_LOG_PREFIX = "[download]"
 # the steps that come after it, which would strand their files.
 STOPPABLE_LOG_PREFIXES = (WAIT_LOG_PREFIX, DOWNLOAD_LOG_PREFIX)
 GOT_ERROR_RE = re.compile(r"^\[download\] Got error: (?P<error>.+?)(?:\. Retrying\b|\. Giving up\b|$)", re.S)
-SKIPPED_FRAGMENT_RE = re.compile(r"^\[download\].*\bSkipping fragment \d+")
+SKIPPED_FRAGMENT_RE = re.compile(r"^\[download\].*\bSkipping fragment (?P<number>\d+)")
+# What they say as they begin with the file of a stream, a new one or an unfinished one alike.
+TOTAL_FRAGMENTS_RE = re.compile(r"^\[\w+\] Total fragments: (?P<total>\d+)")
 # How a site answers for an address that it serves no more: its token ran out, or was taken back.
 EXPIRED_ANSWER_RE = re.compile(r"\bHTTP Error (?:401|403|410)\b")
 # yt-dlp's YouTube extractor says this whenever 優先使用繁體中文標題與說明 is on, which the person asked for.
@@ -290,6 +292,9 @@ class FragmentsKeepFailing(yt_dlp.utils.DownloadError):
     failed in a row: yt-dlp would go on to try each of the rest the same way, for as long as the stream is. With
     ignoreerrors yt-dlp reports it as the failure of that video alone, as it reports any error of a download. With
     --concurrent-fragments, yt-dlp still asks once more for each fragment it had queued before it lets this through.
+
+    Raised too as it gives up on the last fragment of an unfinished file, when none of those that were left has come: it
+    would take what an earlier run had left for the whole of the stream. So it stays unfinished, for a run that is let in.
 
     Fragments that failed because the connection was lost are told in the words of that failure, so the queue tries the
     job again as it does any download whose connection was lost, from the last fragment that came."""
@@ -470,6 +475,10 @@ class YtDlpLogCollector:
         # The fragments given up on since the last data came in, and yt-dlp's words for the last failed try.
         self.fragments_failed = 0
         self.last_failure = ""
+        # Of the file that is being written: how many fragments it is to have, and how many were given up on, or None
+        # once data came in for it.
+        self.file_fragments = 0
+        self.file_given_up: Optional[int] = 0
         # How much of the media yt-dlp said it had when it first said, and has by now: what came in during this run
         # is the difference, since a download that goes on from an earlier one starts with what that one left.
         self.bytes_at_first: Optional[int] = None
@@ -500,9 +509,17 @@ class YtDlpLogCollector:
                     self.on_debug(message)
                 self.cut_short = True
                 raise StreamAddressExpired(self.last_failure)
-        if SKIPPED_FRAGMENT_RE.match(message):
+        begun = TOTAL_FRAGMENTS_RE.match(message)
+        if begun:
+            self.file_fragments, self.file_given_up = int(begun["total"]), 0
+        skipped = SKIPPED_FRAGMENT_RE.match(message)
+        if skipped:
             self.fragments_failed += 1
-            if self.fragments_failed >= FRAGMENT_FAILURES_LIMIT:
+            if self.file_given_up is not None:
+                self.file_given_up += 1
+            # The last one, and all that were tried of the file, which has some from before: those are not the whole of it.
+            nothing_more = self.file_given_up is not None and self.file_given_up < int(skipped["number"]) == self.file_fragments
+            if self.fragments_failed >= FRAGMENT_FAILURES_LIMIT or nothing_more:
                 self.lines.append(message)
                 if self.on_debug:
                     self.on_debug(message)
@@ -518,6 +535,7 @@ class YtDlpLogCollector:
         """Data came in for the download, so the fragments that failed before were not all of them. `downloaded` is
         how much of the media yt-dlp says it has, with what an earlier run left."""
         self.fragments_failed = 0
+        self.file_given_up = None
         if self.bytes_at_first is None:
             self.bytes_at_first = downloaded
         self.bytes_by_now = max(self.bytes_by_now, downloaded)
