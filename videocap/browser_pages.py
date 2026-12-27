@@ -14,7 +14,9 @@ A press of play is often taken by an advertisement first, which opens in a tab o
 was. So such tabs are closed, and play is pressed again while nothing plays, a few times at most.
 
 A site's check for a person is not passed here, nor pressed at: a page that shows one ends the look, and its owner can
-pass it in a window (see videocap.verification). Nothing that a page has the browser download is kept.
+pass it in a window (see videocap.verification). A site may also leave the page alone and put its check in the place of
+what the player asks for once play is pressed, where nobody sees it: the player stays empty then. The browser tells of
+such an answer, which ends the look as well. Nothing that a page has the browser download is kept.
 
 Run by itself, as python -m videocap.browser_pages ADDRESS, it says what a look at that page shows. With --detail it
 says also what was pressed and what the page was made of, to tell why no player came; with --window the browser has a
@@ -89,8 +91,10 @@ LONG_SECONDS = 60.0
 # The room that a page gives its own player, and seldom an advertisement: those are 300 pixels wide, or low.
 PLAYER_WIDTH, PLAYER_HEIGHT = 400, 220
 LEAD_LIMIT = 3
-# How long a window is left open for whoever presses play in it.
+# How long a window is left open for whoever presses play in it, and how often they are led to a check that a site puts
+# in the place of what its player asks for.
 WINDOW_SECONDS = 180.0
+GUIDE_LIMIT = 2
 
 EMPTY_PAGE = "about:blank"
 # On the browser's command line, over what launch tells it. A page that asks for the camera, or to send notifications,
@@ -245,7 +249,8 @@ DESCRIBE_SCRIPT = "/* describe */ (() => {" + STAGE_SCRIPT + r"""
     try {
       const url = new URL(entry.name);
       if (!/^https?:$/.test(url.protocol)) return "";
-      return entry.initiatorType + " " + url.host + url.pathname + (entry.responseStatus >= 400 ? " → " + entry.responseStatus : "");
+      const path = url.pathname.length > 90 ? url.pathname.slice(0, 90) + "…" : url.pathname;
+      return entry.initiatorType + " " + url.host + path + (entry.responseStatus >= 400 ? " → " + entry.responseStatus : "");
     } catch (error) { return ""; }
   };
   const asked = performance.getEntriesByType("resource");
@@ -392,7 +397,7 @@ def joined(before: Document, now: Document) -> Document:
         embedder=now.embedder or before.embedder,
         width=max(before.width, now.width),
         height=max(before.height, now.height),
-        checked=before.checked or now.checked,
+        checked=now.checked,
         videos=tuple(videos.values()),
         playlists=tuple(dict.fromkeys([*before.playlists, *now.playlists])),
     )
@@ -404,6 +409,8 @@ class Sight:
     def __init__(self) -> None:
         self.documents: dict[str, Document] = {}
         self.presses = 0
+        # What was answered with a check for a person, by its address, and how often play had been pressed by then.
+        self.refused: dict[str, int] = {}
 
     def add(self, document: Document) -> None:
         before = self.documents.get(document.address)
@@ -419,6 +426,12 @@ class Sight:
     def check(self) -> str:
         """The address of the page, or of the player it embeds, that asked for a person in its own place, or ""."""
         return next((document.address for document in self.documents.values() if document.checked and not is_small(document)), "")
+
+    def refusal(self, pressed: bool = False) -> str:
+        """The address of what the page, or a player that it embeds, asked its own site for and was answered with a check
+        for a person, or "". With `pressed`, only what was asked for since play was pressed, which is the player's."""
+        own = [document.address for document in self.documents.values() if not (document.embedded and is_small(document))]
+        return next((address for address, presses in self.refused.items() if (presses or not pressed) and any(same_site(address, one) for one in own)), "")
 
 
 # What of it is worth trying
@@ -509,6 +522,7 @@ class OpenPage:
 
     def __init__(self, devtools: DevTools) -> None:
         self.devtools = devtools
+        devtools.heard = []
         pages = [str(info["targetId"]) for info in self.targets() if info.get("type") == "page"]
         # A browser that is asked before it has opened its own page is told to open one.
         self.target = pages[0] if pages else str(devtools.call("Target.createTarget", {"url": EMPTY_PAGE})["targetId"])
@@ -518,10 +532,14 @@ class OpenPage:
         self.busy: dict[str, float] = {}
         # Where play was pressed last, and what was there.
         self.aimed: dict[str, Any] = {}
+        # What the browser told of errors in the page.
+        self.errors: list[dict[str, Any]] = []
         # A page may start a download by itself, and so may the advertisement that takes a press of play.
         devtools.call("Browser.setDownloadBehavior", {"behavior": "deny"})
         # The browser takes an answer to a page's dialog only from who asked to be told of what goes on in the page.
         devtools.call("Page.enable", {}, self.session(self.target))
+        # From the start: a page may clear its console, which is where the browser keeps its errors.
+        devtools.call("Log.enable", {}, self.session(self.target))
 
     def targets(self) -> list[dict[str, Any]]:
         return list(self.devtools.call("Target.getTargets").get("targetInfos", []))
@@ -534,6 +552,8 @@ class OpenPage:
     def session(self, target: str) -> str:
         if target not in self.sessions:
             self.sessions[target] = str(self.devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"])
+            # From then on the browser tells how what it asks for is answered: see hear.
+            self.devtools.call("Network.enable", {}, self.sessions[target], BRIEF_ANSWER_SECONDS)
         return self.sessions[target]
 
     def open(self, url: str, passed: Optional[VerifiedSession] = None) -> None:
@@ -562,6 +582,26 @@ class OpenPage:
         if others:
             self.devtools.call("Page.bringToFront", {}, self.session(self.target))
         return [str(info.get("url") or "") for info in others]
+
+    def hear(self) -> tuple[list[str], bool]:
+        """Goes through what the browser has told of its own accord since the last time: returns the addresses that were
+        answered with a check for a person in place of what the page asked for, and whether the page itself was answered,
+        and not with one, which is there for everybody to see. The errors it told of are kept for troubles."""
+        heard, self.devtools.heard = self.devtools.heard or [], []
+        refused: list[str] = []
+        answered = False
+        for event in heard:
+            given = event.get("params") or {}
+            if event.get("method") != "Network.responseReceived":
+                self.errors.append(event)
+                continue
+            checked = is_check(given["response"].get("headers") or {})
+            if given.get("type") == "Document" and given.get("frameId") == self.target:
+                answered = not checked
+            elif checked:
+                refused.append(str(given["response"].get("url") or ""))
+        self.errors = [event for event in self.errors if event.get("method") in ERROR_EVENTS][-ERROR_LIMIT:]
+        return refused, answered
 
     def ask(self, target: str, script: str) -> Iterator[Any]:
         """What the script tells in each page of this target, the target's own page first. An embedded page of another
@@ -627,16 +667,21 @@ class OpenPage:
         return told_of_page(next(self.ask(self.target, DESCRIBE_SCRIPT), None))
 
     def troubles(self) -> list[str]:
-        """What went wrong in the page until now, as lines to read. The browser has kept account of it, and tells all of
-        it as it is asked to begin telling."""
-        session = self.session(self.target)
-        self.devtools.heard = heard = []
-        try:
-            for account in ("Runtime", "Log"):
-                self.devtools.call(f"{account}.enable", {}, session)
-        finally:
-            self.devtools.heard = None
-        return told_of_troubles(heard)
+        """What went wrong in the page until now, as lines to read. What its scripts did wrong the browser has kept
+        account of, and tells as it is asked to begin telling: not before, since a page can notice that it was asked."""
+        self.devtools.call("Runtime.enable", {}, self.session(self.target))
+        self.hear()
+        return told_of_troubles(self.errors)
+
+
+# What a browser tells of errors in a page, and how much of that is kept.
+ERROR_EVENTS = ("Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded")
+ERROR_LIMIT = 200
+
+
+def is_check(headers: dict[str, Any]) -> bool:
+    """Whether an answer is Cloudflare's check for a person, and not what was asked for, by what it says of itself."""
+    return any(name.lower() == "cf-mitigated" and "challenge" in str(value).lower() for name, value in headers.items())
 
 
 def plays_in_a_frame(embedded: Iterable[Document], width: float, height: float) -> bool:
@@ -690,11 +735,17 @@ def told_of_page(told: Any) -> list[str]:
     return lines
 
 
+def happened(event: dict[str, Any]) -> float:
+    """When it was, by what the browser told of it."""
+    given = event.get("params") or {}
+    return number(given.get("timestamp") or (given.get("entry") or {}).get("timestamp"))
+
+
 def told_of_troubles(heard: Iterable[dict[str, Any]]) -> list[str]:
     """The errors among what a browser told, as lines to read: those of the page's scripts, and what it asked for and was
     refused. The last of them, which are those that followed a press, each once."""
     lines: list[str] = []
-    for event in heard:
+    for event in sorted(heard, key=happened):
         kind, params = event.get("method"), event.get("params") or {}
         what: Any = None
         where = ""
@@ -824,13 +875,14 @@ def watch(
 ) -> None:
     """Looks at the page again and again, and presses play when that is called for, until there is nothing to wait for.
     In a `window` play is pressed by whoever is at it, and not here, nor is a dialog answered: what is waited for is a
-    person, who may take minutes, and a window that is closed ends the look. For the others, see look."""
+    person, who may take minutes, and a window that is closed ends the look. It is for them too to pass a check that the
+    site puts in the place of what its player asks for: they are led to it, and back. For the others, see look."""
     opened = time.monotonic()
     ends = opened + (WINDOW_SECONDS if window else LOOK_SECONDS)
     home = ""
     listed: list[str] = []
-    returns = size = quiet = 0
-    press_at = certain_since = math.inf
+    returns = size = quiet = guided = 0
+    press_at = certain_since = refused_since = math.inf
     told_first = False
     while time.monotonic() < ends and not should_stop():
         if process.poll() is not None:
@@ -868,8 +920,26 @@ def watch(
             if found and found != listed:
                 say("  目前找到：" + "；".join(shown_address(each) for each in found))
             listed = found
-        if sight.check():
+        for refused in page.hear()[0]:
+            sight.refused.setdefault(refused, sight.presses)
+        if sight.check() and not window:
             return
+        if window and sight.refusal() and not sight.leads() and guided <= GUIDE_LIMIT:
+            guided += 1
+            if guided > GUIDE_LIMIT:
+                if say:
+                    say("  通過驗證之後，播放還是被拒絕。")
+                continue
+            if say:
+                say(f"  網站在播放時要求真人驗證（{shown_address(sight.refusal())}）。視窗會帶你到驗證頁，請自己通過，之後會自動回到原本的網頁。")
+            led_to_a_check(page, sight.refusal(), process, should_stop)
+            with contextlib.suppress(DevToolsError):
+                page.open(home)
+            if say:
+                say("  回到原本的網頁了，請再按一次播放。")
+            sight.refused.clear()
+            ends = time.monotonic() + WINDOW_SECONDS
+            continue
         now = time.monotonic()
         ready = bool(documents) and (documents[0].loaded or now - opened >= LOAD_SECONDS)
         quiet = quiet + ready if sight.size() == size else 0
@@ -877,6 +947,11 @@ def watch(
         if any(lead.certain for lead in sight.leads()):
             certain_since = min(certain_since, now)
             if now - certain_since >= SETTLE_SECONDS:
+                return
+        elif sight.refusal(pressed=True) and not sight.leads():
+            # A player that was refused what it plays stays empty, however often play is pressed.
+            refused_since = min(refused_since, now)
+            if now - refused_since >= SETTLE_SECONDS:
                 return
         elif quiet >= QUIET_LIMIT and not window:
             return
@@ -894,6 +969,20 @@ def watch(
                         say(pressed(sight.presses, page.aimed))
             press_at = now + PRESS_AGAIN_SECONDS
         time.sleep(POLL_SECONDS)
+
+
+def led_to_a_check(page: OpenPage, address: str, process: subprocess.Popen[Any], should_stop: Callable[[], bool]) -> None:
+    """Opens this address, where the site shows its check for a person, for whoever is at the window to pass it. Returns
+    once the site answers with something else, which is how one that is passed ends, or when they give up."""
+    page.hear()
+    with contextlib.suppress(DevToolsError):
+        page.open(address)
+        until = time.monotonic() + WINDOW_SECONDS
+        while time.monotonic() < until and process.poll() is None and not should_stop():
+            page.targets()
+            if page.hear()[1]:
+                return
+            time.sleep(POLL_SECONDS)
 
 
 def snapshot(say: Callable[[str], None], title: str, tell: Callable[[], list[str]]) -> None:
@@ -915,7 +1004,8 @@ OPTIONS = ("--detail", "--window")
 USAGE = (
     "用法：python -m videocap.browser_pages 網頁的網址（http:// 或 https:// 開頭，前後加上雙引號） [--detail] [--window]\n"
     "  --detail  多說明每一次按在哪裡，按之前和結束時網頁的樣子，以及網頁自己的錯誤訊息\n"
-    "  --window  開一個真的視窗，由你自己按下播放；這裡不按，只看，彈出的廣告分頁會自動關掉"
+    "  --window  開一個真的視窗，由你自己按下播放；這裡不按，只看，彈出的廣告分頁會自動關掉。\n"
+    "            網站在播放時要求真人驗證的話，會帶你到驗證頁，由你自己通過"
 )
 
 
@@ -940,6 +1030,8 @@ def described(sight: Sight, window: bool = False) -> str:
     lines = [] if window else [f"按了 {sight.presses} 次播放。"]
     if check:
         lines.append(f"{host_of(check)} 要求真人驗證，所以看到這裡就停了，沒有再按。")
+    elif sight.refusal() and not found:
+        lines.append(f"{host_of(sight.refusal())} 在播放時要求真人驗證，所以播放器是空的。（{shown_address(sight.refusal())}）")
     lines.append("找到這些，最可能的在前面：" if found else "沒有找到影片。")
     lines += [f"  {'內嵌網頁' if lead.is_page else '串流或檔案'}（{shown_length(lead.seconds)}）{shown_address(lead.address)}" for lead in found]
     lines.append("看過的網頁：")
@@ -976,7 +1068,9 @@ def main(arguments: Sequence[str]) -> int:
         print(f"沒有順利打開這個網頁：{error}")
         return 1
     print(described(sight, window))
-    if not (options or sight.leads() or sight.check()):
+    if sight.refusal() and not (window or sight.leads() or sight.check()):
+        print("請改用 --window：會開一個真的視窗，由你自己按播放。網站要求驗證時會帶你到驗證頁，也由你自己通過。")
+    elif not (options or sight.leads() or sight.check()):
         print("想知道為什麼沒有找到，請加上 --detail 再執行一次；也可以加上 --window，開一個真的視窗，自己按播放。")
     return 0 if sight.leads() else 1
 

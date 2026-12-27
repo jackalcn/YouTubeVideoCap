@@ -329,6 +329,42 @@ def test_a_check_for_a_person_is_not_pressed_at(clock: Clock) -> None:
     assert watched.sight.check() == PAGE and watched.presses == 0 and watched.found == [] and watched.seconds < 1
 
 
+# What a player asks its own site for when play is pressed.
+PLAY = "https://site.example/api/play/?of=1"
+
+
+def test_a_player_that_is_refused_what_it_plays_is_not_pressed_again(clock: Clock) -> None:
+    empty = {**WAITING, "refused": [PLAY]}
+    watched = Watched(clock, BEFORE, empty)
+    assert watched.sight.refusal() == PLAY and watched.found == [] and watched.presses == 1 and watched.seconds < 8
+    # So it is when the player is another site's, that the page embeds.
+    elsewhere = "https://api.player.example/play"
+    assert Watched(clock, BEFORE, {**WAITING, "refused": [elsewhere]}).sight.refusal() == elsewhere
+
+
+def test_a_check_that_keeps_no_player_from_playing_is_none_of_the_looks(clock: Clock) -> None:
+    # What an advertisement is refused, or a corner of the page, is not the player's.
+    beside = {**BEFORE, "embedded": [embedded("https://ads.example/box", size=SMALL)], "refused": ["https://ads.example/x", "https://count.example/y"]}
+    watched = Watched(clock, BEFORE, beside, PLAYING)
+    assert watched.found == [MASTER, PLAYER] and watched.sight.refusal() == ""
+    # Nor is what the page asked for before play was pressed, which the player may do without.
+    watched = Watched(clock, {**BEFORE, "refused": [PLAY]}, BEFORE, PLAYING)
+    assert watched.found == [MASTER, PLAYER] and watched.presses == 2
+    # And a player that has its video from elsewhere was not kept from it, be it a moment later.
+    assert Watched(clock, BEFORE, {**PLAYING, "refused": [PLAY]}).found == [MASTER, PLAYER]
+    assert Watched(clock, BEFORE, {**WAITING, "refused": [PLAY], "lasts": 1.0}, PLAYING).found == [MASTER, PLAYER]
+    begun = {**WAITING, "embedded": [embedded(PLAYER, video(FED, 0, playing=True))], "refused": [PLAY], "lasts": 5.0}
+    assert Watched(clock, BEFORE, begun, PLAYING).found == [MASTER, PLAYER]
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [({"cf-mitigated": "challenge"}, True), ({"CF-Mitigated": "Challenge"}, True), ({"cf-mitigated": "block"}, False), ({"server": "cloudflare", "x-of": "challenge"}, False), ({}, False)],
+)
+def test_a_check_for_a_person_is_known_by_what_it_says_of_itself(headers: dict[str, str], expected: bool) -> None:
+    assert browser_pages.is_check(headers) is expected
+
+
 def test_what_follows_the_video_at_once_is_waited_for(clock: Clock) -> None:
     after = {**PLAYING, "embedded": [embedded(PLAYER, video(FED, 7200, playing=True), asked=[MASTER, LOW])]}
     assert Watched(clock, {**PLAYING, "lasts": 1.0}, after).found == [MASTER, PLAYER, LOW]
@@ -507,10 +543,10 @@ def test_what_cannot_be_told_of_a_page_is_no_reason_to_lose_the_look() -> None:
 
 ERRORS = [
     ("Runtime.executionContextCreated", {"context": {"id": 1}}),
-    ("Runtime.exceptionThrown", {"exceptionDetails": {"text": "Uncaught", "url": "https://site.example/js/player.js?ver=secret", "exception": {"description": "TypeError: x is not a function\n    at decode (player.js:1:2)"}}}),
-    ("Runtime.consoleAPICalled", {"type": "error", "args": [{"type": "string", "value": "no stream at"}, {"type": "object", "description": "https://cdn.example/a?key=secret"}]}),
+    ("Runtime.exceptionThrown", {"timestamp": 1.0, "exceptionDetails": {"text": "Uncaught", "url": "https://site.example/js/player.js?ver=secret", "exception": {"description": "TypeError: x is not a function\n    at decode (player.js:1:2)"}}}),
+    ("Runtime.consoleAPICalled", {"timestamp": 2.0, "type": "error", "args": [{"type": "string", "value": "no stream at"}, {"type": "object", "description": "https://cdn.example/a?key=secret"}]}),
     ("Runtime.consoleAPICalled", {"type": "log", "args": [{"type": "string", "value": "hello"}]}),
-    ("Log.entryAdded", {"entry": {"source": "network", "level": "error", "text": "Failed to load resource: the server responded with a status of 403 ()", "url": "https://site.example/ajax?key=secret"}}),
+    ("Log.entryAdded", {"entry": {"timestamp": 3.0, "source": "network", "level": "error", "text": "Failed to load resource: the server responded with a status of 403 ()", "url": "https://site.example/ajax?key=secret"}}),
     ("Log.entryAdded", {"entry": {"source": "violation", "level": "verbose", "text": "took long"}}),
 ]
 TROUBLES = [
@@ -524,6 +560,8 @@ def test_the_errors_of_a_page_are_told_each_once_and_without_the_keys() -> None:
     heard = [{"method": name, "params": given} for name, given in ERRORS]
     assert browser_pages.told_of_troubles([*heard, *heard, {"id": 3, "result": {}}]) == TROUBLES
     assert browser_pages.told_of_troubles([]) == ["  沒有"]
+    # In the order that they were in, whichever account of the browser's was told first.
+    assert browser_pages.told_of_troubles(reversed(heard)) == TROUBLES
     # No more than the last of them, and of each no more than its beginning; and one that says nothing is none.
     many = [{"method": "Runtime.exceptionThrown", "params": {"exceptionDetails": {"text": f"{number} " + "x" * 900}}} for number in range(40)]
     told_of = browser_pages.told_of_troubles([*many, {"method": "Runtime.exceptionThrown", "params": {}}])
@@ -589,6 +627,60 @@ def test_a_window_is_waited_for_as_long_as_a_person_takes(clock: Clock) -> None:
     elsewhere = {"page": told("https://other-name.example/1", video("https://other-name.example/long.mp4", 900, playing=True)), "lasts": 1.0}
     gone = Watched(clock, {**BEFORE, "lasts": 3.0}, elsewhere, window=True)
     assert gone.opened == [PAGE] and gone.found == ["https://other-name.example/long.mp4"]
+
+
+def test_whoever_is_at_a_window_is_led_to_the_check_that_keeps_the_player_empty(clock: Clock) -> None:
+    lines: list[str] = []
+    check, through = {"page": told(PLAY, checked=True), "lasts": 30.0}, {"page": told(PLAY)}
+    pressed = {**WAITING, "refused": [PLAY]}
+    steps = ({**BEFORE, "lasts": 3.0}, pressed, check, through, {**BEFORE, "lasts": 3.0}, PLAYING)
+    watched = Watched(clock, *steps, say=lines.append, window=True)
+    # To the check, where the person passes it, and back to the page, where the person presses play once more.
+    assert watched.opened == [PAGE, PLAY, PAGE] and watched.found == [MASTER, PLAYER] and watched.sight.refusal() == ""
+    assert not watched.page.asked_for("Input.dispatchMouseEvent")
+    assert lines == [
+        "  網站在播放時要求真人驗證（https://site.example/api/play/?…）。視窗會帶你到驗證頁，請自己通過，之後會自動回到原本的網頁。",
+        "  回到原本的網頁了，請再按一次播放。",
+        f"  目前找到：{MASTER}；{PLAYER}",
+    ]
+    assert watched.seconds < 50
+    # However long they took over it, they have as long as before to press play.
+    steps = ({**BEFORE, "lasts": 3.0}, pressed, {**check, "lasts": 170.0}, through, {**BEFORE, "lasts": 60.0}, PLAYING)
+    assert Watched(clock, *steps, window=True).found == [MASTER, PLAYER]
+
+
+def test_nobody_is_led_away_from_a_player_that_plays(clock: Clock) -> None:
+    watched = Watched(clock, {**BEFORE, "lasts": 1.0}, {**PLAYING, "refused": [PLAY]}, window=True)
+    assert watched.opened == [PAGE] and watched.found == [MASTER, PLAYER]
+
+
+@pytest.mark.parametrize("how", ["closed", "stopped"])
+def test_a_check_is_waited_for_no_longer_than_there_is_somebody(clock: Clock, how: str) -> None:
+    began = clock.now
+
+    def over() -> bool:
+        return clock.now - began > 6
+
+    steps = ({**BEFORE, "lasts": 1.0}, {**WAITING, "refused": [PLAY]}, {"page": told(PLAY, checked=True)})
+    watched = Watched(clock, *steps, window=True, stop=lambda: how == "stopped" and over(), running=lambda: 0 if how == "closed" and over() else None)
+    assert watched.found == [] and watched.seconds < 12
+
+
+def test_nobody_is_led_to_a_check_again_and_again(clock: Clock) -> None:
+    lines: list[str] = []
+    # The site refuses the player all the same, and answers its check's address with something else at once.
+    pressed, through = {**WAITING, "refused": [PLAY]}, {"page": told(PLAY)}
+    steps = [{**BEFORE, "lasts": 1.0}, pressed, through, {**BEFORE, "lasts": 1.0}, pressed, {**through, "refuses": "net::ERR_ABORTED"}, {**BEFORE, "lasts": 1.0}, pressed]
+    watched = Watched(clock, *steps, say=lines.append, window=True)
+    assert watched.opened == [PAGE, PLAY, PAGE, PLAY, PAGE] and watched.found == [] and watched.sight.refusal() == PLAY
+    assert lines.count("  通過驗證之後，播放還是被拒絕。") == 1 and lines[-1] == "  通過驗證之後，播放還是被拒絕。"
+    # It stays open for them all the same.
+    assert watched.seconds >= browser_pages.WINDOW_SECONDS
+
+
+def test_a_page_that_is_a_check_itself_is_passed_in_the_window_that_shows_it(clock: Clock) -> None:
+    watched = Watched(clock, {"page": told(PAGE, checked=True), "lasts": 30.0}, {**BEFORE, "lasts": 3.0}, PLAYING, window=True)
+    assert watched.opened == [PAGE] and watched.found == [MASTER, PLAYER] and watched.sight.check() == ""
 
 
 def test_a_window_that_is_closed_ends_the_look_and_is_no_failure(clock: Clock) -> None:
@@ -793,10 +885,11 @@ def test_a_look_that_found_nothing_says_how_to_find_out_why(monkeypatch: pytest.
     monkeypatch.setattr(verification, "known_browsers", lambda: [Browser("Chrome", Path("chrome"))])
     monkeypatch.setattr(browser_pages, "unavailable_reason", lambda: "")
 
-    def said_of(telling: dict[str, Any], *options: str) -> str:
+    def said_of(telling: dict[str, Any], *options: str, so: Callable[[Sight], None] = lambda sight: None) -> str:
         sight = Sight()
         sight.presses = 6
         sight.add(pages(telling)[0])
+        so(sight)
         monkeypatch.setattr(browser_pages, "look", lambda *arguments, **more: sight)
         browser_pages.main([PAGE, *options])
         return capsys.readouterr().out
@@ -804,6 +897,15 @@ def test_a_look_that_found_nothing_says_how_to_find_out_why(monkeypatch: pytest.
     advice = "請加上 --detail 再執行一次"
     said = said_of(told(PAGE))
     assert "按了 6 次播放" in said and "沒有找到影片" in said and advice in said
+    # Where the player was refused what it plays, that is why, and it takes a person to go on.
+    def refused(sight: Sight) -> None:
+        sight.refused[PLAY] = 1
+
+    said = said_of(told(PAGE), so=refused)
+    assert "site.example 在播放時要求真人驗證，所以播放器是空的。（https://site.example/api/play/?…）" in said and "請改用 --window" in said and advice not in said
+    assert "請改用 --window" not in said_of(told(PAGE), "--window", so=refused)
+    said = said_of(told(PAGE, video(FILE, 90)), so=refused)
+    assert "要求真人驗證" not in said and "--window" not in said
     # Not where it did, nor where a check for a person is why, nor to who has done so.
     assert advice not in said_of(told(PAGE, video(FILE, 90))) and advice not in said_of(told(PAGE, checked=True))
     assert advice not in said_of(told(PAGE), "--detail")
@@ -839,6 +941,7 @@ class LocalPages:
 
     def __init__(self, host: str) -> None:
         pages: dict[str, tuple[str, str]] = {}
+        guarded: dict[str, str] = {}
         asked: list[str] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -846,7 +949,12 @@ class LocalPages:
                 path = self.path.partition("?")[0]
                 asked.append(path)
                 kind, text = pages.get(path, ("", ""))
-                self.send_response(200 if kind else 404)
+                refused = path in guarded and "passed=yes" not in (self.headers.get("Cookie") or "")
+                if refused:
+                    kind, text = "text/html; charset=utf-8", guarded[path]
+                self.send_response(403 if refused else 200 if kind else 404)
+                if refused:
+                    self.send_header("CF-Mitigated", "challenge")
                 self.send_header("Content-Type", kind or "text/plain")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 if kind == "application/octet-stream":
@@ -855,10 +963,14 @@ class LocalPages:
                 self.end_headers()
                 self.wfile.write(text.encode())
 
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.do_GET()
+
             def log_message(self, *args: object) -> None:
                 pass
 
-        self.pages, self.asked = pages, asked
+        self.pages, self.guarded, self.asked = pages, guarded, asked
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.address = f"http://{host}:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1035,3 +1147,36 @@ def test_a_real_browser_in_a_window_is_left_to_its_owner(quick: None, two_sites:
     sight = look(page, real_browser, say=lines.append, window=True)
     assert sight.leads() == [Lead(playlist, page, seconds=900, certain=True)] and sight.presses == 0 and "/wrong" not in site.asked
     assert lines == [f"  目前找到：{site.address}/master.m3u8"] and profiles_left() == []
+
+
+@pytest.mark.browser
+def test_a_real_browser_is_led_to_the_check_in_the_place_of_what_the_player_asks_for(
+    quick: None, two_sites: tuple[LocalPages, LocalPages], real_browser: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Needs Chrome, Edge or Brave on this machine. The browser is run without a window here, and the site's pages do by
+    themselves what a person would, once in a window: pytest -m browser."""
+    site, _ = two_sites
+    playlist = site.add("/master.m3u8", "#EXTM3U\n", "application/vnd.apple.mpegurl")
+    api = site.add("/api/play", "{}", "application/json")
+    site.guarded["/api/play"] = """<title>Just a moment...</title><script>window._cf_chl_opt = {};
+        setTimeout(() => { document.cookie = "passed=yes; path=/"; location.reload(); }, 700);</script>"""
+    page = site.add(
+        "/watch",
+        f"""<!doctype html>{STYLE}<div class=player><div class=play></div></div><script>{FEED}
+        async function start() {{
+          document.querySelector(".player").innerHTML = '<video style="width:800px;height:450px"></video>';
+          const answer = await fetch("/api/play", {{method: "POST"}});
+          if (answer.ok) feed(document.querySelector("video"), "{playlist}", 900);
+        }}
+        document.querySelector(".play").onclick = start;
+        if (location.search === "?person") setTimeout(start, 700);</script>""",
+    )
+    # Nobody is there to pass it: the first press is the last, and the look says why.
+    sight = look(page, real_browser)
+    assert sight.refusal() == api and sight.presses == 1 and sight.leads() == [] and sight.check() == ""
+    monkeypatch.setattr(browser_pages, "WINDOW_ARGUMENTS", ("--headless=new", "--window-size=1280,900", "--deny-permission-prompts", "--autoplay-policy=no-user-gesture-required"))
+    lines: list[str] = []
+    sight = look(page + "?person", real_browser, say=lines.append, window=True)
+    assert sight.leads() == [Lead(playlist, page + "?person", seconds=900, certain=True)] and sight.presses == 0 and sight.refusal() == ""
+    assert [line[:14] for line in lines] == ["  網站在播放時要求真人驗證（"[:14], "  回到原本的網頁了，請再按一次播放。"[:14], "  目前找到：http://127"[:14]]
+    assert profiles_left() == []

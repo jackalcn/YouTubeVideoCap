@@ -11,8 +11,9 @@ A step is a JSON object:
   aim        where play is and what is there, or null when there is nothing to press: a player that does not play,
              unless the step says otherwise. "gone" when the page goes elsewhere just as it is asked
   describe   what the page tells when it is asked what it is made of: see browser_pages.DESCRIBE_SCRIPT
-  errors     what the browser has kept account of, and tells once it is asked to begin telling: each the name of an event
-             and its parameters
+  errors     what the browser tells of errors in the page once it was asked to begin telling, with what there was until
+             then: each the name of an event and its parameters
+  refused    addresses that the page, or one in it, then asks for and is answered with a check for a person
   popup      true: something was opened in front of the page, which takes every press until it is closed and the page is
              brought back. Or the address that it was opened at
   dialog     true: the page has a dialog open, and until that is answered nothing else is, the press that opened it too
@@ -51,6 +52,13 @@ def told(address: str, *videos: dict[str, Any], asked: Any = (), size: tuple[flo
     return {**page, "videos": list(videos), "asked": [[one, ""] if isinstance(one, str) else one for one in asked], **more}
 
 
+def answered(address: str, checked: bool, kind: str) -> dict[str, Any]:
+    """What a browser tells of an answer. A check for a person says of itself that it is one."""
+    headers = {"Content-Type": "text/html", **({"CF-Mitigated": "challenge"} if checked else {})}
+    response = {"url": address, "status": 403 if checked else 200, "headers": headers}
+    return {"method": "Network.responseReceived", "params": {"type": kind, "frameId": PAGE_TARGET, "response": response}}
+
+
 class FakePage:
     def __init__(self, steps: list[dict[str, Any]], clock: Any = time) -> None:
         self.steps = steps
@@ -66,8 +74,9 @@ class FakePage:
         self.told_of_dialogs = False
         self.sessions: dict[str, str] = {}
         self.contexts: list[dict[str, Any]] = []
-        # What the browser tells before its next answer.
+        # What the browser tells before its next answer, and what it was asked to tell of.
         self.events: list[dict[str, Any]] = []
+        self.telling: set[str] = set()
         # At none of them yet: a browser starts with an empty page.
         self.at = -1
 
@@ -75,8 +84,17 @@ class FakePage:
         """To the next step, of which the last one has none."""
         if self.at + 1 >= len(self.steps):
             return
+        before = self.step["page"]
         self.at += 1
         self.since = self.clock.monotonic()
+        page = self.step["page"]
+        # The browser tells how what a page asks for is answered, and the page itself, as when a check that was passed
+        # gives its place to what was asked for.
+        if (page["address"], page["checked"]) != (before["address"], before["checked"]):
+            self.events.append(answered(page["address"], page["checked"], "Document"))
+        self.events += [answered(address, True, "XHR") for address in self.step.get("refused", [])]
+        for account in self.telling:
+            self.tell_errors(account)
         self.dialog = bool(self.step.get("dialog"))
         if self.step.get("popup"):
             self.popups.append(f"popup-{self.at}")
@@ -84,6 +102,9 @@ class FakePage:
             self.in_front = False
         if self.step.get("replaced"):
             self.sessions = {session: target for session, target in self.sessions.items() if target == PAGE_TARGET}
+
+    def tell_errors(self, account: str) -> None:
+        self.events += [{"method": name, "params": given} for name, given in self.step.get("errors", []) if name.split(".")[0] == account]
 
     @property
     def step(self) -> dict[str, Any]:
@@ -159,8 +180,12 @@ class FakePage:
         if method == "Page.enable":
             self.told_of_dialogs = True
             return {}
+        if method == "Network.enable":
+            return {}
         if method in ("Runtime.enable", "Log.enable"):
-            self.events += [{"method": name, "params": given} for name, given in self.step.get("errors", []) if name.split(".")[0] == method.split(".")[0]]
+            account = method.split(".")[0]
+            self.telling.add(account)
+            self.tell_errors(account)
             return {}
         if method in ("Browser.setDownloadBehavior", "Storage.setCookies"):
             return {}
