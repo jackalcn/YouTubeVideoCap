@@ -4,11 +4,13 @@ tests marked `browser` do the same."""
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -332,6 +334,46 @@ def test_a_browser_is_not_started_under_the_compatibility_layer_of_the_app(tmp_p
     monkeypatch.setenv("KEPT", "as it is")
     verification.launch(verification.Browser("Edge", Path("msedge.exe")), PAGE, tmp_path)
     assert "__COMPAT_LAYER" not in started[0] and started[0]["KEPT"] == "as it is"
+
+
+def test_a_browser_is_told_its_port_or_picks_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[list[str]] = []
+    monkeypatch.setattr(verification, "start_tied_process", lambda command, **options: started.append(command))
+    verification.launch(verification.Browser("Chrome", Path("chrome")), PAGE, tmp_path)
+    verification.launch(verification.Browser("Chrome", Path("chrome")), PAGE, tmp_path, port=9333)
+    # The browser takes itself for one that a program runs only where it picks the port itself.
+    assert "--remote-debugging-port=0" in started[0] and "--remote-debugging-port=9333" in started[1]
+    assert 1024 < verification.free_port() < 65536
+
+
+def test_where_a_browser_listens_is_asked_at_its_port_and_of_nobody_else(tmp_path: Path) -> None:
+    program = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    answers = iter([b"not what a browser says", b'{"Browser": "Chrome"}', b'{"webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/x"}'])
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = next(answers)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        # Written in the profile by some other browser, which is not the one that was told its port.
+        (tmp_path / "DevToolsActivePort").write_text("5\n/devtools/browser/other\n", encoding="utf-8")
+        assert verification.read_endpoint(tmp_path, program, port=server.server_address[1]) == "ws://127.0.0.1:1/devtools/browser/x"
+        assert verification.read_endpoint(tmp_path, program) == "ws://127.0.0.1:5/devtools/browser/other"
+        assert verification.endpoint_at(verification.free_port()) == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        program.kill()
+        program.wait()
 
 
 def test_a_browser_that_cannot_tell_its_client_hints_still_gives_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,6 +14,7 @@ A step is a JSON object:
   errors     what the browser tells of errors in the page once it was asked to begin telling, with what there was until
              then: each the name of an event and its parameters
   refused    addresses that the page, or one in it, then asks for and is answered with a check for a person
+  again      true: the page itself is answered with a check once more, as when a site does not accept the one before
   popup      true: something was opened in front of the page, which takes every press until it is closed and the page is
              brought back. Or the address that it was opened at
   dialog     true: the page has a dialog open, and until that is answered nothing else is, the press that opened it too
@@ -52,11 +53,12 @@ def told(address: str, *videos: dict[str, Any], asked: Any = (), size: tuple[flo
     return {**page, "videos": list(videos), "asked": [[one, ""] if isinstance(one, str) else one for one in asked], **more}
 
 
-def answered(address: str, checked: bool, kind: str) -> dict[str, Any]:
-    """What a browser tells of an answer. A check for a person says of itself that it is one."""
+def answered(address: str, checked: bool, kind: str, frame: str = PAGE_TARGET) -> dict[str, Any]:
+    """What a browser tells of an answer to what a page, or one that it embeds, asked for. A check for a person says of
+    itself that it is one."""
     headers = {"Content-Type": "text/html", **({"CF-Mitigated": "challenge"} if checked else {})}
     response = {"url": address, "status": 403 if checked else 200, "headers": headers}
-    return {"method": "Network.responseReceived", "params": {"type": kind, "frameId": PAGE_TARGET, "response": response}}
+    return {"method": "Network.responseReceived", "params": {"type": kind, "frameId": frame, "response": response}}
 
 
 class FakePage:
@@ -77,6 +79,7 @@ class FakePage:
         # What the browser tells before its next answer, and what it was asked to tell of.
         self.events: list[dict[str, Any]] = []
         self.telling: set[str] = set()
+        self.tells_answers = False
         # At none of them yet: a browser starts with an empty page.
         self.at = -1
 
@@ -84,15 +87,20 @@ class FakePage:
         """To the next step, of which the last one has none."""
         if self.at + 1 >= len(self.steps):
             return
-        before = self.step["page"]
+        before, around = self.step["page"], {page["address"] for page in self.step.get("embedded", [])}
         self.at += 1
         self.since = self.clock.monotonic()
         page = self.step["page"]
         # The browser tells how what a page asks for is answered, and the page itself, as when a check that was passed
         # gives its place to what was asked for.
-        if (page["address"], page["checked"]) != (before["address"], before["checked"]):
-            self.events.append(answered(page["address"], page["checked"], "Document"))
-        self.events += [answered(address, True, "XHR") for address in self.step.get("refused", [])]
+        answers = [answered(address, True, "XHR") for address in self.step.get("refused", [])]
+        if (page["address"], page["checked"]) != (before["address"], before["checked"]) or self.step.get("again"):
+            answers.insert(0, answered(page["address"], page["checked"], "Document"))
+        for inside in self.step.get("embedded", []):
+            if inside["address"] not in around:
+                answers.append(answered(inside["address"], inside["checked"], "Document", inside["address"]))
+        if self.tells_answers:
+            self.events += answers
         for account in self.telling:
             self.tell_errors(account)
         self.dialog = bool(self.step.get("dialog"))
@@ -138,7 +146,7 @@ class FakePage:
         if method == "Target.getTargets":
             here = {"targetId": PAGE_TARGET, "type": "page", "url": self.step.get("url", self.step["page"]["address"])}
             kinds = {**{name: "page" for name in self.popups}, **{page["address"]: "iframe" for page in self.step.get("embedded", [])}}
-            return {"targetInfos": [{"targetId": "worker-1", "type": "worker"}, here, *({"targetId": name, "type": kind, "url": self.popup_at.get(name, "")} for name, kind in kinds.items())]}
+            return {"targetInfos": [{"targetId": "worker-1", "type": "worker"}, here, *({"targetId": name, "type": kind, "url": self.popup_at.get(name, name)} for name, kind in kinds.items())]}
         if method == "Target.attachToTarget":
             session = f"session-{len(self.calls)}"
             self.sessions[session] = params["targetId"]
@@ -181,6 +189,7 @@ class FakePage:
             self.told_of_dialogs = True
             return {}
         if method == "Network.enable":
+            self.tells_answers = self.tells_answers or target == PAGE_TARGET
             return {}
         if method in ("Runtime.enable", "Log.enable"):
             account = method.split(".")[0]

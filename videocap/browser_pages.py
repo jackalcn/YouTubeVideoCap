@@ -53,6 +53,7 @@ from videocap.verification import (
     close_browser,
     ended_soon,
     find_browser,
+    free_port,
     launch,
     no_browser_reason,
     read_endpoint,
@@ -91,10 +92,13 @@ LONG_SECONDS = 60.0
 # The room that a page gives its own player, and seldom an advertisement: those are 300 pixels wide, or low.
 PLAYER_WIDTH, PLAYER_HEIGHT = 400, 220
 LEAD_LIMIT = 3
-# How long a window is left open for whoever presses play in it, and how often they are led to a check that a site puts
-# in the place of what its player asks for.
+# How long a window is left open for whoever presses play in it; how often they are led to a check that a site puts in
+# the place of what its player asks for; and how often the site may ask there again before it is taken to accept nobody.
 WINDOW_SECONDS = 180.0
 GUIDE_LIMIT = 2
+CHECK_LIMIT = 4
+# The site of Cloudflare's check itself, which is a page within the page that asks for a person. It is for them alone.
+CHECK_HOST = "challenges.cloudflare.com"
 
 EMPTY_PAGE = "about:blank"
 # On the browser's command line, over what launch tells it. A page that asks for the camera, or to send notifications,
@@ -108,8 +112,8 @@ HIDDEN_ARGUMENTS = (
     "--disable-background-networking",
     "--disable-component-update",
 )
-# The same for a browser that has a window: it is the owner who presses play there, and hears what plays.
-WINDOW_ARGUMENTS = tuple(argument for argument in HIDDEN_ARGUMENTS if argument not in ("--headless=new", "--mute-audio"))
+# The same for a browser that has a window. It is a person who uses it, and so it is one like any other of theirs.
+WINDOW_ARGUMENTS = ("--window-size=1280,900",)
 # What a browser calls itself when it runs without a window, and with one.
 HIDDEN_NAME, WINDOW_NAME = "HeadlessChrome/", "Chrome/"
 
@@ -583,13 +587,14 @@ class OpenPage:
             self.devtools.call("Page.bringToFront", {}, self.session(self.target))
         return [str(info.get("url") or "") for info in others]
 
-    def hear(self) -> tuple[list[str], bool]:
+    def hear(self) -> tuple[list[str], list[bool]]:
         """Goes through what the browser has told of its own accord since the last time: returns the addresses that were
-        answered with a check for a person in place of what the page asked for, and whether the page itself was answered,
-        and not with one, which is there for everybody to see. The errors it told of are kept for troubles."""
+        answered with a check for a person in place of what the page asked for; and how the page itself was answered,
+        each time that it was: with a check, which is there for everybody to see, or not. The errors it told of are kept
+        for troubles."""
         heard, self.devtools.heard = self.devtools.heard or [], []
         refused: list[str] = []
-        answered = False
+        checks: list[bool] = []
         for event in heard:
             given = event.get("params") or {}
             if event.get("method") != "Network.responseReceived":
@@ -597,11 +602,11 @@ class OpenPage:
                 continue
             checked = is_check(given["response"].get("headers") or {})
             if given.get("type") == "Document" and given.get("frameId") == self.target:
-                answered = not checked
+                checks.append(checked)
             elif checked:
                 refused.append(str(given["response"].get("url") or ""))
         self.errors = [event for event in self.errors if event.get("method") in ERROR_EVENTS][-ERROR_LIMIT:]
-        return refused, answered
+        return refused, checks
 
     def ask(self, target: str, script: str) -> Iterator[Any]:
         """What the script tells in each page of this target, the target's own page first. An embedded page of another
@@ -620,7 +625,8 @@ class OpenPage:
         """The page as it is now, and then what it embeds. Empty when the page itself could not be asked, as between
         two pages. An embedded page that goes away while it is asked, or whose scripts leave it no time to answer, is
         passed over, and so are those that `until` leaves no time for."""
-        targets = [self.target, *(str(info["targetId"]) for info in self.targets() if info.get("type") == "iframe")]
+        embedded = [info for info in self.targets() if info.get("type") == "iframe" and host_of(str(info.get("url") or "")) != CHECK_HOST]
+        targets = [self.target, *(str(info["targetId"]) for info in embedded)]
         found: list[Document] = []
         for target in targets:
             if not self.busy.get(target, 0.0) <= time.monotonic() < until:
@@ -778,8 +784,10 @@ def opened_browser(browser: Browser, agent: str = "", proxy: str = "", window: b
     devtools: Optional[DevTools] = None
     try:
         arguments = [*(WINDOW_ARGUMENTS if window else HIDDEN_ARGUMENTS), *([f"--user-agent={agent}"] if agent else [])]
-        process = launch(browser, EMPTY_PAGE, profile, browser_proxy(proxy), arguments)
-        devtools = DevTools(read_endpoint(profile, process), ANSWER_SECONDS)
+        # What presses play by itself is a program, and the browser may say so; a person at a window is none.
+        port = free_port() if window else 0
+        process = launch(browser, EMPTY_PAGE, profile, browser_proxy(proxy), arguments, port)
+        devtools = DevTools(read_endpoint(profile, process, port=port), ANSWER_SECONDS)
         yield process, devtools
     finally:
         close_browser(process, devtools, profile)
@@ -932,12 +940,15 @@ def watch(
                 continue
             if say:
                 say(f"  網站在播放時要求真人驗證（{shown_address(sight.refusal())}）。視窗會帶你到驗證頁，請自己通過，之後會自動回到原本的網頁。")
-            led_to_a_check(page, sight.refusal(), process, should_stop)
+            endless = led_to_a_check(page, sight.refusal(), process, should_stop)
             with contextlib.suppress(DevToolsError):
                 page.open(home)
             if say:
-                say("  回到原本的網頁了，請再按一次播放。")
-            sight.refused.clear()
+                say("  網站一直重複要求驗證，沒有放行，所以回到原本的網頁，不再帶你過去。" if endless else "  回到原本的網頁了，請再按一次播放。")
+            if endless:
+                guided = GUIDE_LIMIT + 1
+            else:
+                sight.refused.clear()
             ends = time.monotonic() + WINDOW_SECONDS
             continue
         now = time.monotonic()
@@ -971,18 +982,23 @@ def watch(
         time.sleep(POLL_SECONDS)
 
 
-def led_to_a_check(page: OpenPage, address: str, process: subprocess.Popen[Any], should_stop: Callable[[], bool]) -> None:
+def led_to_a_check(page: OpenPage, address: str, process: subprocess.Popen[Any], should_stop: Callable[[], bool]) -> bool:
     """Opens this address, where the site shows its check for a person, for whoever is at the window to pass it. Returns
-    once the site answers with something else, which is how one that is passed ends, or when they give up."""
+    once the site answers with something else, which is how one that is passed ends, or when they give up; and whether it
+    was the site that would not have it end."""
+    asked = 0
     page.hear()
     with contextlib.suppress(DevToolsError):
         page.open(address)
         until = time.monotonic() + WINDOW_SECONDS
         while time.monotonic() < until and process.poll() is None and not should_stop():
             page.targets()
-            if page.hear()[1]:
-                return
+            checks = page.hear()[1]
+            asked += checks.count(True)
+            if False in checks or asked > CHECK_LIMIT:
+                return asked > CHECK_LIMIT
             time.sleep(POLL_SECONDS)
+    return False
 
 
 def snapshot(say: Callable[[str], None], title: str, tell: Callable[[], list[str]]) -> None:

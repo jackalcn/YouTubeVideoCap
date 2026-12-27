@@ -631,7 +631,9 @@ def test_a_window_is_waited_for_as_long_as_a_person_takes(clock: Clock) -> None:
 
 def test_whoever_is_at_a_window_is_led_to_the_check_that_keeps_the_player_empty(clock: Clock) -> None:
     lines: list[str] = []
-    check, through = {"page": told(PLAY, checked=True), "lasts": 30.0}, {"page": told(PLAY)}
+    # A page within the check's page is answered as any is, which passes nobody.
+    inside = embedded("https://challenges.cloudflare.com/turnstile/1", size=(300, 65))
+    check, through = {"page": told(PLAY, checked=True), "embedded": [inside], "lasts": 30.0}, {"page": told(PLAY)}
     pressed = {**WAITING, "refused": [PLAY]}
     steps = ({**BEFORE, "lasts": 3.0}, pressed, check, through, {**BEFORE, "lasts": 3.0}, PLAYING)
     watched = Watched(clock, *steps, say=lines.append, window=True)
@@ -678,6 +680,30 @@ def test_nobody_is_led_to_a_check_again_and_again(clock: Clock) -> None:
     assert watched.seconds >= browser_pages.WINDOW_SECONDS
 
 
+def test_nobody_is_kept_in_a_check_that_never_ends(clock: Clock) -> None:
+    lines: list[str] = []
+    pressed, check = {**WAITING, "refused": [PLAY]}, {"page": told(PLAY, checked=True), "lasts": 5.0}
+    again = {**check, "again": True}
+    # The last time that it asks, nothing but leaving ends it.
+    endless = [{**BEFORE, "lasts": 1.0}, pressed, check, again, again, again, {"page": told(PLAY, checked=True), "again": True}]
+    watched = Watched(clock, *endless, BEFORE, say=lines.append, window=True)
+    # Back to the page; and what was the matter is still known at the end.
+    assert watched.opened == [PAGE, PLAY, PAGE] and watched.sight.refusal() == PLAY
+    assert lines[1:] == ["  網站一直重複要求驗證，沒有放行，所以回到原本的網頁，不再帶你過去。"]
+    # And to the check no more, though play is pressed and refused again.
+    assert Watched(clock, *endless, {**BEFORE, "lasts": 1.0}, pressed, window=True).opened == [PAGE, PLAY, PAGE]
+    # One that asks three times and then lets them through is not such a one.
+    steps = [{**BEFORE, "lasts": 1.0}, pressed, check, again, again, {"page": told(PLAY)}, {**BEFORE, "lasts": 1.0}, PLAYING]
+    assert Watched(clock, *steps, window=True).found == [MASTER, PLAYER]
+
+
+def test_the_check_itself_is_left_alone(clock: Clock) -> None:
+    inside = embedded("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/1", size=(300, 65))
+    watched = Watched(clock, {**BEFORE, "embedded": [inside, embedded(PLAYER)], "lasts": 5.0}, PLAYING, window=True)
+    asked = {params["targetId"] for params in watched.page.asked_for("Target.attachToTarget")}
+    assert PLAYER in asked and inside["address"] not in asked
+
+
 def test_a_page_that_is_a_check_itself_is_passed_in_the_window_that_shows_it(clock: Clock) -> None:
     watched = Watched(clock, {"page": told(PAGE, checked=True), "lasts": 30.0}, {**BEFORE, "lasts": 3.0}, PLAYING, window=True)
     assert watched.opened == [PAGE] and watched.found == [MASTER, PLAYER] and watched.sight.check() == ""
@@ -714,6 +740,8 @@ def test_a_browser_is_opened_without_a_window_and_named_as_with_one(quick: None,
     arguments = json.loads(log.read_text(encoding="utf-8"))
     # Told on the command line, which is what covers the pages that a page embeds too.
     assert "--headless=new" in arguments and f"--user-agent={hidden.replace('Headless', '')}" in arguments
+    # It is a program that presses play here, and the browser is left to say so.
+    assert "--remote-debugging-port=0" in arguments
     assert "--proxy-server=socks5://proxy.example:1080" in arguments and not any("secret" in argument for argument in arguments)
     # It starts at an empty page, for there is more to tell it before it asks the site for anything.
     assert arguments[-1] == "about:blank" and profiles_left() == []
@@ -797,8 +825,12 @@ def test_a_window_is_a_browser_with_a_window_that_is_not_told_how_to_introduce_i
     sight = look(PAGE, chosen_browser(), VerifiedSession("site.example", (), "The owner's own browser"), window=True)
     assert sight.leads() == [] and profiles_left() == []
     given = json.loads(arguments.read_text(encoding="utf-8"))
-    assert "--headless=new" not in given and "--mute-audio" not in given and not any(argument.startswith("--user-agent") for argument in given)
+    # One like any other that a person uses: nothing about it is as in a hidden one, and it is told its port, without which
+    # it would declare to every page that a program runs it.
+    assert not set(given) & (set(browser_pages.HIDDEN_ARGUMENTS) - {"--window-size=1280,900"}) and not any(argument.startswith("--user-agent") for argument in given)
     assert "--window-size=1280,900" in given and given[-1] == "about:blank"
+    port = next(argument.partition("=")[2] for argument in given if argument.startswith("--remote-debugging-port="))
+    assert int(port) > 0
     # Nor is it asked how it names itself, which is what a browser without a window is for.
     assert "Browser.getVersion" not in [json.loads(line)[0] for line in calls.read_text(encoding="utf-8").splitlines()]
 

@@ -1,6 +1,6 @@
 """A program that stands in for a Chromium-based browser: it opens no window, listens on the debugging connection a
-browser opens in its profile, and answers the few commands that videocap.verification and videocap.browser_pages ask of
-one.
+browser opens, at the port it is told or at one that it writes in its profile, and answers the few commands that
+videocap.verification and videocap.browser_pages ask of one.
 
 What it says is set by the FAKE_CHROMIUM environment variable, a JSON object:
   cookies        cookies it holds from the start, as the browser's own list gives them
@@ -99,15 +99,26 @@ def handle(connection: Any) -> None:
             os._exit(0)
 
 
+def say_where(connection: Any, request: Any) -> Any:
+    """Tells whoever asks at the port where the debugging connection is, as a browser does."""
+    if request.path != "/json/version":
+        return None
+    told = json.dumps({"Browser": "Chrome/157.0.0.0", "webSocketDebuggerUrl": f"ws://{request.headers['Host']}/devtools/browser/fake"})
+    return connection.respond(200, told)
+
+
 def main() -> None:
     if scenario.get("argv_log"):
         Path(scenario["argv_log"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
     if scenario.get("exit_at_once"):
         sys.exit(3)
     profile = Path(next(argument.split("=", 1)[1] for argument in sys.argv if argument.startswith("--user-data-dir=")))
-    with serve(handle, "127.0.0.1", 0) as server:
-        port = server.socket.getsockname()[1]
-        (profile / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/fake\n", encoding="utf-8")
+    given = int(next(argument.split("=", 1)[1] for argument in sys.argv if argument.startswith("--remote-debugging-port=")))
+    with serve(handle, "127.0.0.1", given, process_request=say_where) as server:
+        # One that is told its port writes it nowhere.
+        if not given:
+            port = server.socket.getsockname()[1]
+            (profile / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/fake\n", encoding="utf-8")
         if scenario.get("exit_after") is not None:
             threading.Timer(float(scenario["exit_after"]), close_window).start()
         server.serve_forever()

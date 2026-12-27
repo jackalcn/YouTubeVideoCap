@@ -13,11 +13,13 @@ only the site's are kept. What is kept stays in memory, until the app ends."""
 
 from __future__ import annotations
 
+import http.client
 import http.cookiejar
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -357,13 +359,24 @@ def remove_stale_profiles() -> None:
             continue
 
 
-def launch(browser: Browser, address: str, profile: Path, proxy: str = "", extra: Sequence[str] = ()) -> subprocess.Popen[Any]:
-    """Starts the browser at this address. `extra` is what else it is told on its command line, over what is here."""
+def free_port() -> int:
+    """A port that nobody on this machine listens at now."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def launch(browser: Browser, address: str, profile: Path, proxy: str = "", extra: Sequence[str] = (), port: int = 0) -> subprocess.Popen[Any]:
+    """Starts the browser at this address. `extra` is what else it is told on its command line, over what is here.
+
+    `port` is where its debugging connection listens. With 0 the browser picks one, and takes itself for one that a
+    program runs, which it tells every page that asks: so it is right for one that a program does run. One that is told
+    its port takes itself for one that is only looked into, which is right for a window that a person uses."""
     command = [
         str(browser.path),
         f"--user-data-dir={profile}",
-        # Port 0 lets the browser pick one, and write it in the profile for the window to read.
-        "--remote-debugging-port=0",
+        # The browser writes the one that it picks in the profile, for read_endpoint to read.
+        f"--remote-debugging-port={port}",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -388,13 +401,32 @@ def ended_soon(process: subprocess.Popen[Any], timeout: float = END_SECONDS) -> 
     return True
 
 
-def read_endpoint(profile: Path, process: subprocess.Popen[Any], timeout: float = START_SECONDS) -> str:
-    """The address of the browser's debugging connection, which it writes in its profile once it listens."""
+def endpoint_at(port: int) -> str:
+    """The address of the debugging connection of the browser that listens at this port, or "" while none does."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+    try:
+        connection.request("GET", "/json/version")
+        return str(json.loads(connection.getresponse().read())["webSocketDebuggerUrl"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return ""
+    finally:
+        connection.close()
+
+
+def read_endpoint(profile: Path, process: subprocess.Popen[Any], timeout: float = START_SECONDS, port: int = 0) -> str:
+    """The address of the browser's debugging connection, once it listens: it tells that at the port it was given, and
+    writes it in its profile when it was given none."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         code = process.poll()
         if code is not None:
             raise DevToolsError(f"瀏覽器一啟動就結束了（代碼 {code}），請再試一次。")
+        if port:
+            endpoint = endpoint_at(port)
+            if endpoint:
+                return endpoint
+            time.sleep(0.1)
+            continue
         try:
             lines = (profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()
         except OSError:
