@@ -1159,11 +1159,19 @@ class ProgressTracker:
         self.progress_ui.progress(self.fraction, text=" · ".join(parts))
 
 
+# What any browser says of itself, and of where it asks from. A site's own player may add a key of its viewer's to it.
+ORDINARY_HEADERS = frozenset(("user-agent", "accept", "accept-language", "accept-encoding", "referer", "origin"))
+
+
 def without_cookies(value: Any) -> Any:
     """What yt-dlp writes down of a video, without the cookies it keeps with the video and each of its formats so that
-    --load-info-json could download it again. The app never does, and people share these files without thinking of that."""
+    --load-info-json could download it again. The app never does, and people share these files without thinking of that.
+    What it keeps of the headers it asked with is only what any browser says: see ORDINARY_HEADERS."""
     if isinstance(value, dict):
-        return {key: without_cookies(item) for key, item in value.items() if key != "cookies"}
+        kept = {key: without_cookies(item) for key, item in value.items() if key != "cookies"}
+        if isinstance(kept.get("http_headers"), dict):
+            kept["http_headers"] = {name: said for name, said in kept["http_headers"].items() if name.lower() in ORDINARY_HEADERS or name.lower().startswith("sec-")}
+        return kept
     if isinstance(value, list):
         return [without_cookies(item) for item in value]
     return value
@@ -1391,13 +1399,17 @@ PAGE_STREAM_NOTE = "這個網頁沒有直接列出影片：串流網址取自它
 # For what was found in a page that the page embeds, or is one, with PageStream.source for where.
 EMBEDDED_STREAM_NOTE = "這個網頁沒有直接列出影片：{source}，下載時以那個內嵌網頁當來源網頁（Referer）。串流在 {host}。"
 EMBEDDED_NOTE = "這個網頁沒有直接列出影片：{source}。"
-BROWSER_STREAM_NOTE = "這個網頁的播放器要用瀏覽器打開才會出現：{source}，下載時以 {referer} 當來源網頁（Referer）。串流在 {host}。"
+BROWSER_STREAM_NOTE = "這個網頁的播放器要用瀏覽器打開才會出現：{source}，{how}。串流在 {host}。"
+# How it was asked for: as the browser did, or, when that was not seen, by the usual rules.
+DOWNLOADED_AS_THE_BROWSER = "下載時照瀏覽器要它的方式要求"
+DOWNLOADED_BY_THE_RULES = "下載時以 {referer} 當來源網頁（Referer）"
 
 
 def page_stream_note(candidate: PageStream) -> str:
     """The note of a download that came by a page's search: where the video was found."""
     if candidate.by_browser and candidate.kind != PLAIN:
-        return BROWSER_STREAM_NOTE.format(source=candidate.source(), referer=host_of(candidate.referer or candidate.page_url), host=host_of(candidate.address))
+        how = DOWNLOADED_AS_THE_BROWSER if candidate.request else DOWNLOADED_BY_THE_RULES.format(referer=host_of(candidate.referer or candidate.page_url))
+        return BROWSER_STREAM_NOTE.format(source=candidate.source(), how=how, host=host_of(candidate.address))
     if candidate.kind != STREAM:
         return EMBEDDED_NOTE.format(source=candidate.source())
     if candidate.frame:

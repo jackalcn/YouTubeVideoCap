@@ -155,6 +155,11 @@ def merge_http_headers(*parts: Mapping[str, str]) -> dict[str, str]:
     return merged
 
 
+def referer_in(headers: Mapping[str, Any]) -> str:
+    """The Referer among these headers, or "" when there is none."""
+    return next((str(value).strip() for name, value in headers.items() if str(name).lower() == "referer"), "")
+
+
 def is_youtube_host(host: str) -> bool:
     return host in YOUTUBE_HOSTS or host in HOST_ALIASES or host == STUDIO_HOST
 

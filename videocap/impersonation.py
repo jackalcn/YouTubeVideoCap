@@ -55,6 +55,9 @@ HTTP_FORBIDDEN = 403
 # Cloudflare's header on the page that asks a visitor to prove they are a person.
 CHALLENGE_HEADER = "cf-mitigated"
 CHALLENGE_VALUE = "challenge"
+# Among the options of a run, and none of yt-dlp's own: the cookies, as SiteCookies, that a browser sent for the stream
+# that the run is for. youtube_dl takes them out again, and puts them where yt-dlp sends each to its own site only.
+COOKIES_OPTION = "videocap_cookies"
 # Where YouTube's pages, API, streams and pictures are served from, and Google's sign-in and consent pages.
 YOUTUBE_REQUEST_DOMAINS = (
     "youtube.com",
@@ -304,11 +307,17 @@ def youtube_dl(base: Any, opts: dict[str, Any], url: str, other_sites: bool, ref
     fetched as a browser would gets one that can do it. Every other one is never told to impersonate. For the owner's
     link to another site, either kind notes in `refusals`, when given, what the site refused it with. A link to a site
     whose check for a person the owner passed in a browser (see videocap.verification) gets that browser's cookies and
-    way of introducing itself."""
+    way of introducing itself; a stream that a browser found, the cookies that it was asked for with there."""
     another_site = bool(other_sites and host_of(url) and not is_youtube_url(url))
+    cookies: list[Any] = []
+    if COOKIES_OPTION in opts:
+        opts = dict(opts)
+        sent = opts.pop(COOKIES_OPTION)
+        cookies = [*sent] if another_site else []
     verified = verified_sites.session_for(url) if another_site else None
     if verified:
         opts = with_verified_session(opts, verified)
+        cookies = [*verified.live_cookies(), *cookies]
     if offered_to(url, other_sites):
         ydl = session_class(base)(opts)
         ydl.refusals = refusals
@@ -320,9 +329,8 @@ def youtube_dl(base: Any, opts: dict[str, Any], url: str, other_sites: bool, ref
             ydl.refusals = refusals
         else:
             ydl = base(opts)
-    if verified:
-        for cookie in verified.live_cookies():
-            ydl.cookiejar.set_cookie(cookie.as_cookie())
+    for cookie in cookies:
+        ydl.cookiejar.set_cookie(cookie.as_cookie())
     return ydl
 
 

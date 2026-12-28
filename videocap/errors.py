@@ -528,17 +528,22 @@ REFERER_OVER_THE_PLAYERS = (
     "「進階 yt-dlp 參數」的來源網頁（Referer：{owner}）蓋過了 App 照播放器算出來的來源（{computed}）。"
     "這個網站可能只接受後者；如果這一行是之前照 HTTP 403 的提示填的，可以拿掉再試一次。"
 )
+# The same, for a player that was seen to send none.
+REFERER_WHERE_NONE_IS_SENT = (
+    "「進階 yt-dlp 參數」填了來源網頁（Referer：{owner}），但瀏覽器要這個串流時沒有送出來源網頁。"
+    "這個網站可能因此拒絕，可以拿掉那一行再試一次。"
+)
 
 
 def add_overridden_referer_advice(message: str, owner: str, computed: str) -> str:
     """A site's refusal of what a page's search found, with a word on the owner's Referer when it was sent in place of
-    the one the app had worked out. A Referer that is the address of a stream has advice of its own: see
-    add_referer_advice."""
-    if not owner or not computed or owner == computed or is_media_link(owner):
+    the one the app would have sent, `computed`, which is "" for a player that sends none. A Referer that is the address
+    of a stream has advice of its own: see add_referer_advice."""
+    if not owner or owner == computed or is_media_link(owner):
         return message
     if failure_kind(message) not in REFUSAL_KINDS:
         return message
-    advice = REFERER_OVER_THE_PLAYERS.format(owner=owner, computed=computed)
+    advice = (REFERER_OVER_THE_PLAYERS if computed else REFERER_WHERE_NONE_IS_SENT).format(owner=owner, computed=computed)
     return message if advice in message else f"{message}\n\n{advice}"
 
 

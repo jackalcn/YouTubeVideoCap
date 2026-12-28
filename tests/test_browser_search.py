@@ -4,6 +4,7 @@ browser is a program of tests/fake_chromium.py; with a real one, a test of tests
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -12,26 +13,55 @@ import pytest
 
 import videocap.browser_pages as browser_pages
 import videocap.browser_search as browser_search
+import videocap.impersonation as impersonation
 import videocap.page_streams as page_streams
 import videocap.verification as verification
 from conftest import needs_ffmpeg
-from fake_pages import told, video
+from fake_browser import browser_fixture  # noqa: F401
+from fake_pages import AGENT, asking, told, video
 from offline_web import LocalSite, new_site_fixture, web_media_fixture  # noqa: F401
 from offline_youtube import duration_of
 from test_browser_pages import BEFORE, FED, FILE, MASTER, PAGE, PLAYER, PLAYING, embedded, pages, quick_fixture  # noqa: F401
-from test_page_streams import NO_VIDEO, all_failing, download, inspect, owner_options, pair, searching
+from test_page_streams import NO_VIDEO, Progress, all_failing, download, inspect, owner_options, pair, searching
 from test_stream_refresh import download as download_without_pauses, no_pause_before_a_retry  # noqa: F401
 from test_verification import fake_browser, passed, profiles_left
 from videocap.browser_pages import Sight
 from videocap.browser_search import SearchUnavailable, start_search, streams_of
-from videocap.downloader import BROWSER_STREAM_LOST, BROWSER_STREAM_NOTE, empty_outcome, page_without_a_video
-from videocap.errors import HTTP_403, STREAM_EXPIRED, failure_kind, humanize_human_check, humanize_ytdlp_error
-from videocap.page_streams import BROWSER_FOUND_BUT_FAILED, BROWSER_STREAM_DETAIL, FOUND_LIMIT, FRAME, PLAIN, STREAM, FoundStreams, PageStream, found_by_browser
-from videocap.verification import Browser, DevToolsError
+from videocap.downloader import (
+    BROWSER_STREAM_LOST,
+    BROWSER_STREAM_NOTE,
+    DOWNLOADED_AS_THE_BROWSER,
+    DOWNLOADED_BY_THE_RULES,
+    empty_outcome,
+    page_without_a_video,
+    run_download,
+)
+from videocap.errors import HTTP_403, REFERER_WHERE_NONE_IS_SENT, STREAM_EXPIRED, failure_kind, humanize_human_check, humanize_ytdlp_error
+from videocap.options import LoginSource, build_base_options
+from videocap.page_streams import (
+    ASKED_AS_THE_BROWSER,
+    BROWSER_FOUND_BUT_FAILED,
+    BROWSER_STREAM_DETAIL,
+    FOUND_LIMIT,
+    FRAME,
+    PLAIN,
+    STREAM,
+    FoundStreams,
+    PageStream,
+    found_by_browser,
+)
+from videocap.verification import Browser, BrowserRequest, DevToolsError, SiteCookie
 
 
 NewSite = Callable[[], LocalSite]
 CHROME = Browser("Chrome", Path("chrome"))
+# How a player asked whose page tells browsers to name no Referer, and which says a key of its own as well.
+SAID = {
+    "Accept": "*/*", "Accept-Language": "zh-TW,zh;q=0.9", "Origin": "https://player.example", "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors",
+    "User-Agent": AGENT, "sec-ch-ua": '"Chromium";v="157"', "X-Key": "key-of-the-viewer",
+}  # fmt: skip
+COOKIE = SiteCookie("seen", "cookie-of-the-viewer", "127.0.0.1")
+AS_THE_PLAYER = BrowserRequest(tuple(SAID.items()), (COOKIE,))
 
 
 def sight_of(*tellings: dict[str, Any]) -> Sight:
@@ -118,7 +148,97 @@ def test_that_what_a_browser_found_was_refused_is_told_before_what_the_rest_of_t
         # The page around the player asks the app for a person, which would not help with the stream.
         search.failed(candidate, refused if candidate.kind == STREAM else humanize_human_check("", PLAYER, "player.example"), PLAYER)
     failure = search.failure(NO_VIDEO)
-    assert failure.error.startswith(BROWSER_FOUND_BUT_FAILED.format(host="cdn.example") + refused) and failure_kind(failure.error) == HTTP_403
+    assert failure.error.startswith(BROWSER_FOUND_BUT_FAILED.format(host="cdn.example", how="") + refused) and failure_kind(failure.error) == HTTP_403
+
+
+# How it was asked for
+
+
+def test_a_stream_comes_with_how_the_browser_asked_for_it() -> None:
+    sight = sight_of(told(PAGE, title="A film"), embedded(PLAYER, video(FED, 7200), asked=[MASTER]))
+    sight.requests = {MASTER: AS_THE_PLAYER, PLAYER: AS_THE_PLAYER}
+    stream, frame = streams_of(sight, PAGE)
+    assert stream.request is AS_THE_PLAYER and stream.headers() == SAID
+    # A page that is read is asked for as any page is, by the usual rules.
+    assert frame.request is None and frame.headers() == {"Referer": "https://site.example/"}
+    # So is a stream when it is not known how the browser did.
+    sight.requests = {}
+    assert streams_of(sight, PAGE)[0].headers() == {"Referer": "https://player.example/", "Origin": "https://player.example"}
+    # YouTube's own servers get nothing of a browser's, whatever page plays from them.
+    served = "https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8"
+    sight = sight_of(told(PAGE, video(FED, 7200), asked=[served]))
+    sight.requests = {served: AS_THE_PLAYER}
+    assert [(stream.address, stream.request) for stream in streams_of(sight, PAGE)] == [(served, None)]
+
+
+def test_a_run_for_it_is_told_what_the_browser_said_and_the_cookies_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = PageStream(PAGE, MASTER, referer=PLAYER, request=AS_THE_PLAYER)
+
+    def options(address: str = MASTER, other_sites: bool = True, impersonate: bool = False, request: Optional[BrowserRequest] = AS_THE_PLAYER) -> dict[str, Any]:
+        return build_base_options(impersonation.Silent(), 3, LoginSource(), None, True, other_sites, impersonate, page_streams.replace(stream, address=address, request=request))
+
+    assert options()["http_headers"] == SAID and options()[impersonation.COOKIES_OPTION] == (COOKIE,)
+    assert impersonation.COOKIES_OPTION not in options(request=BrowserRequest(tuple(SAID.items())))
+    # A visitor's run is told of neither, nor is one for a link to YouTube.
+    for told_nothing in (options(other_sites=False), options("https://www.youtube.com/watch?v=abc123def45")):
+        assert "http_headers" not in told_nothing and impersonation.COOKIES_OPTION not in told_nothing
+    # One that passes for a browser passes for one like that which found it.
+    monkeypatch.setattr(impersonation, "ready", lambda: True)
+    monkeypatch.setattr(impersonation, "browser_like", lambda major: f"like {major}")
+    assert options(impersonate=True)["impersonate"] == "like 157" and options(impersonate=True, request=None)["impersonate"] == impersonation.any_browser()
+
+
+def test_its_cookies_go_to_their_own_site_and_to_no_other() -> None:
+    import yt_dlp
+
+    opts = {"quiet": True, "logger": impersonation.Silent(), impersonation.COOKIES_OPTION: (COOKIE,)}
+    with impersonation.youtube_dl(yt_dlp.YoutubeDL, opts, "https://127.0.0.1/master.m3u8", True) as ydl:
+        assert ydl.cookiejar.get_cookie_header("https://127.0.0.1/a.ts") == "seen=cookie-of-the-viewer"
+        assert ydl.cookiejar.get_cookie_header("https://cdn.example/a.ts") is None and impersonation.COOKIES_OPTION not in ydl.params
+    # What was handed in is as it was; and neither a visitor's run nor YouTube gets them.
+    assert opts[impersonation.COOKIES_OPTION] == (COOKIE,)
+    for url, other_sites in (("https://127.0.0.1/master.m3u8", False), ("https://www.youtube.com/watch?v=abc123def45", True)):
+        with impersonation.youtube_dl(yt_dlp.YoutubeDL, opts, url, other_sites) as ydl:
+            assert list(ydl.cookiejar) == [] and impersonation.COOKIES_OPTION not in ydl.params
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("locked", [False, True], ids=["open", "with a key"])
+def test_a_stream_is_downloaded_just_as_the_player_asked_for_it(new_site: NewSite, tmp_path: Path, locked: bool) -> None:
+    site = new_site()
+    stream = site.add_stream("as-first-asked/hls", locked=locked)
+    site.first_said = {name.lower(): value for name, value in SAID.items()}
+    url = site.write_page("watch.html", "Built by a script", "<p>player</p>")
+    # By the usual rules it is refused.
+    found_by_browser.add(url, [PageStream(url, stream, referer="https://player.example/e/1")])
+    assert failure_kind(inspect(url, tmp_path)["error"]) == HTTP_403
+
+    found_by_browser.add(url, [PageStream(url, stream, referer="https://player.example/e/1", request=AS_THE_PLAYER)])
+    assert inspect(url, tmp_path)["error"] == ""
+    lines: list[str] = []
+    outcome = run_download(url, owner_options(url, tmp_path, write_infojson=True), Progress(), on_log=lines.append)
+    assert outcome["errors"] == [] and duration_of(Path(outcome["items"][0]["path"])) == pytest.approx(2, abs=0.5) and DOWNLOADED_AS_THE_BROWSER in outcome["notes"][0]
+    segments = site.segments("as-first-asked/hls")
+    assert bool(site.asked_for("as-first-asked/hls/segments.key")) is locked
+    assert segments and all(headers.get("cookie") == "seen=cookie-of-the-viewer" for segment in segments for headers in site.headers_for(segment))
+    # The keys among what was said are in nothing that is kept or shown; the rest is, as yt-dlp keeps it.
+    [info] = tmp_path.glob("*.info.json")
+    written = info.read_text(encoding="utf-8")
+    kept = written + json.dumps([outcome["notes"], outcome["errors"], lines], default=str, ensure_ascii=False)
+    assert "of-the-viewer" not in kept and AGENT in written and any("瀏覽器找到的串流" in line for line in lines)
+
+
+def test_a_referer_of_the_owners_is_named_when_the_player_sent_none(new_site: NewSite, tmp_path: Path) -> None:
+    site = new_site()
+    stream = site.add_playlist("as-first-asked/index.m3u8")
+    site.first_said = {name.lower(): value for name, value in SAID.items()}
+    url = site.write_page("watch.html", "Built by a script", "<p>player</p>")
+    found_by_browser.add(url, [PageStream(url, stream, request=AS_THE_PLAYER)])
+    assert inspect(url, tmp_path)["error"] == ""
+    # The owner has the last word, and is told what may have come of it.
+    error = inspect(url, tmp_path, ytdlp_extra_args="--referer https://site.example/")["error"]
+    assert failure_kind(error) == HTTP_403 and REFERER_WHERE_NONE_IS_SENT.format(owner="https://site.example/") in error
+    assert dict(site.referers_for("as-first-asked/index.m3u8")).get("https://site.example/") == SAID["Origin"]
 
 
 # The page, downloaded
@@ -143,7 +263,7 @@ def test_a_page_downloads_from_what_a_browser_found_there(new_site: NewSite, tmp
     saved = Path(item["path"])
     assert saved.stem.startswith("Built by a script") and duration_of(saved) == pytest.approx(2, abs=0.5)
     assert item["webpage_url"] == url and item["video_id"] == report["video_id"]
-    assert outcome["notes"][0] == BROWSER_STREAM_NOTE.format(source=BROWSER_STREAM_DETAIL, referer="127.0.0.1", host="127.0.0.1")
+    assert outcome["notes"][0] == BROWSER_STREAM_NOTE.format(source=BROWSER_STREAM_DETAIL, how=DOWNLOADED_BY_THE_RULES.format(referer="127.0.0.1"), host="127.0.0.1")
     # Asked for as the player asked for it: by the page that holds the player, and not by the one around that.
     segments = stream_site.segments("referred/hls")
     assert segments and all(set(stream_site.referers_for(segment)) == {(player_site.base + "/", player_site.base)} for segment in segments)
@@ -152,9 +272,11 @@ def test_a_page_downloads_from_what_a_browser_found_there(new_site: NewSite, tmp
 def test_what_a_browser_found_and_the_app_cannot_read_is_told_so(new_site: NewSite, tmp_path: Path) -> None:
     site = new_site()
     url = site.write_page("watch.html", "Built by a script", "<p>player</p>")
-    found_by_browser.add(url, [PageStream(url, site.url("forbidden/index.m3u8"))])
-    for error in (inspect(url, tmp_path)["error"], download(url, tmp_path)["errors"][0]):
-        assert error.startswith(BROWSER_FOUND_BUT_FAILED.format(host="127.0.0.1")) and failure_kind(error) == HTTP_403
+    # With a word on how it was asked for, when that is how the browser did.
+    for request, how in ((None, ""), (AS_THE_PLAYER, ASKED_AS_THE_BROWSER)):
+        found_by_browser.add(url, [PageStream(url, site.url("forbidden/index.m3u8"), request=request)])
+        for error in (inspect(url, tmp_path)["error"], download(url, tmp_path)["errors"][0]):
+            assert error.startswith(BROWSER_FOUND_BUT_FAILED.format(host="127.0.0.1", how=how)) and failure_kind(error) == HTTP_403
 
 
 def test_a_page_that_refuses_the_app_is_downloaded_from_what_a_browser_found(new_site: NewSite, tmp_path: Path) -> None:
@@ -330,13 +452,15 @@ def test_no_search_is_started_where_no_browser_can_be_opened(monkeypatch: pytest
 
 def test_the_whole_of_a_search_with_a_program_for_a_browser(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(browser_search, "_current", None)
-    for window, steps in ((False, [BEFORE, PLAYING]), (True, [{**BEFORE, "lasts": 0.5}, PLAYING])):
+    playing = {**PLAYING, "tells": asking(MASTER, PLAYER, SAID)}
+    for window, steps in ((False, [BEFORE, playing]), (True, [{**BEFORE, "lasts": 0.5}, playing])):
         page_streams.found_by_browser.clear()
         fake_browser(tmp_path, monkeypatch, steps=steps)
         search = start_search(PAGE, window)
         search.join(30)
         assert search.status().state == browser_search.FOUND, search.status().message
-        assert [stream.address for stream in found_by_browser.of(PAGE)] == [MASTER, PLAYER] and profiles_left() == []
+        stream, frame = found_by_browser.of(PAGE)
+        assert (stream.address, frame.address) == (MASTER, PLAYER) and stream.headers() == SAID and frame.request is None and profiles_left() == []
 
 
 def test_a_length_that_is_not_known_is_said_not_to_be(monkeypatch: pytest.MonkeyPatch, ready: None) -> None:

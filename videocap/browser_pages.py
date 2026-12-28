@@ -8,7 +8,8 @@ The browser is the one that videocap.verification opens for a site's check, in a
 time and removed after, but without a window. Every so often it is asked, over the same debugging connection, what is in
 the page at that moment and in every page that it embeds: each video, how long it is and where it comes from, and the
 playlists that were asked for. leads() then says what of all that is worth trying, the likeliest first, among the
-advertisements and previews that such pages are full of.
+advertisements and previews that such pages are full of. How the browser asked for each is kept as well, for the app to
+ask in the same way: some sites serve a stream only to who asks for it just as their own player does.
 
 A press of play is often taken by an advertisement first, which opens in a tab of its own and leaves the player as it
 was. So such tabs are closed, and play is pressed again while nothing plays, a few times at most.
@@ -36,7 +37,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 from urllib.parse import urldefrag, urlsplit
 
 from videocap.sites import host_of, link_kind
@@ -44,6 +45,7 @@ from videocap.tooling import format_duration
 from videocap.verification import (
     PROFILE_DIR_PREFIX,
     Browser,
+    BrowserRequest,
     DevTools,
     DevToolsError,
     NoAnswer,
@@ -51,6 +53,7 @@ from videocap.verification import (
     VerifiedSession,
     browser_proxy,
     close_browser,
+    cookie_told,
     ended_soon,
     find_browser,
     free_port,
@@ -97,6 +100,10 @@ LEAD_LIMIT = 3
 WINDOW_SECONDS = 180.0
 GUIDE_LIMIT = 2
 CHECK_LIMIT = 4
+# How long a page has to ask for its stream once more, when it was not seen how its player did; and of how many requests
+# it is remembered what went out before it is known what they were for.
+ASK_SECONDS = 2.0
+UNKNOWN_LIMIT = 200
 # The site of Cloudflare's check itself, which is a page within the page that asks for a person. It is for them alone.
 CHECK_HOST = "challenges.cloudflare.com"
 
@@ -125,6 +132,14 @@ PLAYLIST_PATH_RE = re.compile(r"\.(?:m3u8|mpd)$", re.I)
 PLAYLIST_ANYWHERE_RE = re.compile(r"\.(?:m3u8|mpd)(?![a-z0-9])", re.I)
 SEGMENT_PATH_RE = re.compile(r"\.(?:ts|m4s|mp4|m4a|aac|vtt|key|jpe?g|png|webp|gif)$", re.I)
 PLAYLIST_TYPE_RE = re.compile(r"mpegurl|dash\+xml", re.I)
+# How a page asks for what may be its video, in the browser's words. A playlist is one however it is asked for.
+VIDEO_REQUESTS = ("XHR", "Fetch", "Media")
+# What is of one request alone, or of the connection that it goes over, among what a browser says as it asks. So is what
+# begins as in OWN_BEGINNINGS: the last of them Kaspersky's antivirus has a page say to it, and takes out on the way.
+OWN_HEADERS = frozenset(
+    ("host", "connection", "content-length", "content-type", "accept-encoding", "cookie", "range", "cache-control", "pragma", "priority")
+)
+OWN_BEGINNINGS = (":", "if-", "x-kl-")
 
 # Asked in a world of its own beside the page's scripts, which shares the page with them and none of what they changed.
 # The first words tell the scripts apart to whoever reads the connection, as tests/fake_pages.py does.
@@ -265,6 +280,17 @@ DESCRIBE_SCRIPT = "/* describe */ (() => {" + STAGE_SCRIPT + r"""
   ].map(named).filter(Boolean))].slice(0, 40);
   return JSON.stringify({width: innerWidth, height: innerHeight, webdriver: navigator.webdriver, stage, others, covers, requests});
 })()"""
+
+# Has the page that a player is in ask for its stream, as the player does. The answer is let go of as it begins: what is
+# wanted is what the browser says as it asks, which it tells in full only of what it does ask for, and not of what it has
+# kept from before. It is told the page's address, the stream's, and how to ask.
+ASK_SCRIPT = "/* ask */ (([page, address, mode]) => {" + r"""
+  if (location.href.split("#")[0] !== page) return "false";
+  const enough = new AbortController();
+  fetch(address, {mode, cache: "no-store", signal: enough.signal}).catch(() => {}).finally(() => enough.abort());
+  setTimeout(() => enough.abort(), 5000);
+  return "true";
+})("""
 
 
 @dataclass(frozen=True)
@@ -417,6 +443,8 @@ class Sight:
         self.presses = 0
         # What was answered with a check for a person, by its address, and how often play had been pressed by then.
         self.refused: dict[str, int] = {}
+        # How the browser asked for the streams and the files among the leads, by their addresses, as far as it told.
+        self.requests: dict[str, BrowserRequest] = {}
 
     def add(self, document: Document) -> None:
         before = self.documents.get(document.address)
@@ -520,6 +548,30 @@ def leads(documents: Iterable[Document]) -> list[Lead]:
     return list(found.values())[:LEAD_LIMIT]
 
 
+# How the browser asked for it
+
+
+class Asked(NamedTuple):
+    """What the browser tells of a request as a page makes it: not all of what then goes out, which it tells apart."""
+
+    address: str
+    document: str
+    headers: dict[str, Any]
+
+
+def request_told(asked: Asked, went_out: Optional[dict[str, Any]]) -> BrowserRequest:
+    """A request, by what the browser told of it: all of what went out, or else what the page had it say, with what it adds
+    to that itself. A header that it tells of as empty, as the Referer is of a page that names none, is not sent."""
+    said = dict((went_out or {}).get("headers") or {"Accept": "*/*", **asked.headers})
+    page, target = urlsplit(asked.document), urlsplit(asked.address)
+    if not went_out and page.netloc and (page.scheme, page.netloc) != (target.scheme, target.netloc):
+        said["Origin"] = f"{page.scheme}://{page.netloc}"
+    headers = tuple((name, str(value)) for name, value in said.items() if value and name.lower() not in OWN_HEADERS and not name.lower().startswith(OWN_BEGINNINGS))
+    # Those that it kept back, as another site's, are told of too.
+    cookies = tuple(cookie_told(each["cookie"]) for each in (went_out or {}).get("associatedCookies") or [] if not each.get("blockedReasons"))
+    return BrowserRequest(headers, cookies)
+
+
 # The browser
 
 
@@ -540,6 +592,10 @@ class OpenPage:
         self.aimed: dict[str, Any] = {}
         # What the browser told of errors in the page.
         self.errors: list[dict[str, Any]] = []
+        # The requests for what may be a video, by the browser's number for each, and what went out for each number, which
+        # it may tell first. One that is sent on to another address is told of once more under its number.
+        self.asked: dict[str, list[Asked]] = {}
+        self.went_out: dict[str, list[dict[str, Any]]] = {}
         # A page may start a download by itself, and so may the advertisement that takes a press of play.
         devtools.call("Browser.setDownloadBehavior", {"behavior": "deny"})
         # The browser takes an answer to a page's dialog only from who asked to be told of what goes on in the page.
@@ -558,8 +614,9 @@ class OpenPage:
     def session(self, target: str) -> str:
         if target not in self.sessions:
             self.sessions[target] = str(self.devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"])
-            # From then on the browser tells how what it asks for is answered: see hear.
-            self.devtools.call("Network.enable", {}, self.sessions[target], BRIEF_ANSWER_SECONDS)
+            # From then on the browser tells what the page asks for, and how that is answered: see hear. The page itself is
+            # asked this as the browser starts, when a machine that is busy with something else takes its time.
+            self.devtools.call("Network.enable", {}, self.sessions[target], OPEN_SECONDS if target == self.target else BRIEF_ANSWER_SECONDS)
         return self.sessions[target]
 
     def open(self, url: str, passed: Optional[VerifiedSession] = None) -> None:
@@ -598,8 +655,14 @@ class OpenPage:
         refused: list[str] = []
         checks: list[bool] = []
         for event in heard:
-            given = event.get("params") or {}
-            if event.get("method") != "Network.responseReceived":
+            given, method = event.get("params") or {}, event.get("method")
+            if method == "Network.requestWillBeSent":
+                self.note_request(given)
+                continue
+            if method == "Network.requestWillBeSentExtraInfo":
+                self.went_out.setdefault(str(given.get("requestId")), []).append(given)
+                continue
+            if method != "Network.responseReceived":
                 self.errors.append(event)
                 continue
             checked = is_check(given["response"].get("headers") or {})
@@ -608,7 +671,52 @@ class OpenPage:
             elif checked:
                 refused.append(str(given["response"].get("url") or ""))
         self.errors = [event for event in self.errors if event.get("method") in ERROR_EVENTS][-ERROR_LIMIT:]
+        for number in [number for number in self.went_out if number not in self.asked][:-UNKNOWN_LIMIT]:
+            del self.went_out[number]
         return refused, checks
+
+    def note_request(self, given: dict[str, Any]) -> None:
+        """Remembers a request for what may be a video. One by which the browser first asks whether the page may ask is no
+        such request, though it is for the same address."""
+        request, number = given.get("request") or {}, str(given.get("requestId"))
+        address = str(request.get("url") or "")
+        if number in self.asked or (request.get("method") == "GET" and (given.get("type") in VIDEO_REQUESTS or is_playlist(address))):
+            self.asked.setdefault(number, []).append(Asked(address, str(given.get("documentURL") or ""), request.get("headers") or {}))
+
+    def request_for(self, address: str, partly: bool = False) -> Optional[BrowserRequest]:
+        """How the browser asked for this address, the last time that it told of, or None. Of what it answers by itself,
+        from what it has kept or by a script of the site's, it tells only `partly`: what the page had it say."""
+        wanted = urldefrag(address).url
+        for number, askings in reversed(self.asked.items()):
+            went_out = self.went_out.get(number, [])
+            for index, asked in enumerate(askings):
+                if asked.address == wanted and (partly or index < len(went_out)):
+                    return request_told(asked, went_out[index] if index < len(went_out) else None)
+        return None
+
+    def learn_requests(self, sight: Sight) -> None:
+        """Has the page of each player whose request for its stream was not seen ask for it once more. The browser tells of
+        an embedded page's requests only since it was first asked about that page, and one of another site may have asked
+        for its stream by then."""
+        for lead in sight.leads():
+            if lead.is_page or self.request_for(lead.address):
+                continue
+            holder = sight.documents.get(lead.document)
+            # What a <video> itself asks for is asked for in another way than what a script does.
+            of_a_video = holder is not None and any(video.source == lead.address for video in holder.videos)
+            script = ASK_SCRIPT + json.dumps([lead.document, lead.address, "no-cors" if of_a_video else "cors"]) + ")"
+            for target in [self.target, *self.embedded()]:
+                # One that did not answer just now holds no player that plays.
+                if self.busy.get(target, 0.0) > time.monotonic():
+                    continue
+                with contextlib.suppress(DevToolsError, KeyError, TypeError, ValueError):
+                    if any(self.ask(target, script)):
+                        break
+            until = time.monotonic() + ASK_SECONDS
+            while self.request_for(lead.address) is None and time.monotonic() < until:
+                time.sleep(POLL_SECONDS / 5)
+                self.targets()
+                self.hear()
 
     def ask(self, target: str, script: str) -> Iterator[Any]:
         """What the script tells in each page of this target, the target's own page first. An embedded page of another
@@ -623,14 +731,16 @@ class OpenPage:
             answer = self.devtools.call("Runtime.evaluate", asked, session, limit)
             yield json.loads(answer["result"].get("value") or "null")
 
+    def embedded(self) -> list[str]:
+        """The embedded pages of other sites, without that of a check, which is for a person alone."""
+        return [str(info["targetId"]) for info in self.targets() if info.get("type") == "iframe" and host_of(str(info.get("url") or "")) != CHECK_HOST]
+
     def documents(self, until: float = math.inf) -> list[Document]:
         """The page as it is now, and then what it embeds. Empty when the page itself could not be asked, as between
         two pages. An embedded page that goes away while it is asked, or whose scripts leave it no time to answer, is
         passed over, and so are those that `until` leaves no time for."""
-        embedded = [info for info in self.targets() if info.get("type") == "iframe" and host_of(str(info.get("url") or "")) != CHECK_HOST]
-        targets = [self.target, *(str(info["targetId"]) for info in embedded)]
         found: list[Document] = []
-        for target in targets:
+        for target in [self.target, *self.embedded()]:
             if not self.busy.get(target, 0.0) <= time.monotonic() < until:
                 continue
             around = ""
@@ -860,6 +970,10 @@ def look(
             page.open(url, passed)
             try:
                 watch(page, sight, process, should_stop, say, detail, window)
+                if not should_stop():
+                    # What was found is worth having without it.
+                    with contextlib.suppress(DevToolsError):
+                        page.learn_requests(sight)
                 if say and detail:
                     snapshot(say, "最後，網頁的樣子", page.describe)
                     snapshot(say, "網頁自己的錯誤訊息", page.troubles)
@@ -867,6 +981,9 @@ def look(
                 # A window is closed by whoever has it, whenever they like, and what was seen till then is the look.
                 if not (window and ended_soon(process)):
                     raise
+            streams = [lead.address for lead in sight.leads() if not lead.is_page]
+            told = {address: page.request_for(address) or page.request_for(address, partly=True) for address in streams}
+            sight.requests = {address: request for address, request in told.items() if request}
     except (WebSocketException, OSError) as error:
         raise DevToolsError(f"瀏覽器沒有開起來，或中途關閉了（{error}）") from error
     finally:

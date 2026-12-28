@@ -51,6 +51,10 @@ REFERRED_FOLDER = "/referred/"
 # site handed out and that is not used up, and anything else gets a bare HTTP 403: as a stream whose address a site
 # signs for a short while. See add_token_page.
 TOKEN_FOLDER = "/tokened/"
+# Anything in a folder of this name is served only to a request that says just what the first one for anything in it said,
+# which is the page's own player's, but for what is of the one request alone; and anything else gets a bare HTTP 403.
+FIRST_ASKED_FOLDER = "/as-first-asked/"
+OF_ONE_REQUEST = {"host", "connection", "accept-encoding", "cookie", "range", "cache-control", "pragma"}
 TOKEN_PARAMETER = "token"
 CHECK_PAGE = b"<!doctype html><html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>"
 # The letters and digits a packer writes its codes with, which a test writes them with by its own hand.
@@ -89,6 +93,7 @@ class SiteHandler(http.server.SimpleHTTPRequestHandler):
         if as_browser:
             self.site.browser_requests.append(self.path)
         self.site.seen.append((self.path, {name.lower(): value for name, value in self.headers.items()}))
+        unlike_the_first = FIRST_ASKED_FOLDER in self.path and not self.site.asks_as_the_first(self.site.seen[-1][1])
         unreferred = REFERRED_FOLDER in self.path and not self.site.accepts_referer(self.headers.get("Referer", ""))
         unverified = VERIFIED_FOLDER in self.path and not self.site.accepts_clearance(self.headers.get("Cookie", ""), self.headers.get("User-Agent", ""))
         moved_to = self.site.moved.get(self.path.split("?")[0])
@@ -98,7 +103,7 @@ class SiteHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Location", moved_to)
             self.send_header("Content-Length", "0")
             self.end_headers()
-        elif self.path.startswith(REFUSED_PREFIX) or (self.path.startswith(BROWSERS_ONLY_PREFIX) and not as_browser) or unreferred:
+        elif self.path.startswith(REFUSED_PREFIX) or (self.path.startswith(BROWSERS_ONLY_PREFIX) and not as_browser) or unreferred or unlike_the_first:
             self.send_error(403, "Forbidden")
         elif token_page is not None:
             self.send_page(self.site.next_text(self.path.split("?")[0]).replace("{token}", self.site.hand_out_token()))
@@ -154,6 +159,8 @@ class LocalSite:
         self.seen: list[tuple[str, dict[str, str]]] = []
         self.clearance_value = ""
         self.clearance_agent = ""
+        # What the first request said for anything in a folder named `as-first-asked`, or what a test says that it did.
+        self.first_said: dict[str, str] = {}
         # The addresses under FLAKY_PREFIX that have been asked for once.
         self.asked_once: set[str] = set()
         # The paths that answer with a redirect, each to its new address.
@@ -298,6 +305,11 @@ class LocalSite:
         cookies = [part.strip() for part in cookie_header.split(";")]
         return bool(self.clearance_value) and f"{CLEARANCE_COOKIE}={self.clearance_value}" in cookies and (not self.clearance_agent or agent == self.clearance_agent)
 
+    def asks_as_the_first(self, headers: dict[str, str]) -> bool:
+        said = {name: value for name, value in headers.items() if name not in OF_ONE_REQUEST}
+        self.first_said = self.first_said or said
+        return said == self.first_said
+
     def headers_for(self, path: str) -> list[dict[str, str]]:
         """All the headers of each request that named this path."""
         return [headers for requested, headers in self.seen if requested.split("?")[0] == f"/{path.lstrip('/')}"]
@@ -316,12 +328,17 @@ class LocalSite:
         """The Referer and the Origin of each request that named this path."""
         return [(referer, origin) for requested, referer, origin in self.referers if requested.split("?")[0] == f"/{path.lstrip('/')}"]
 
-    def add_stream(self, folder: str = "hls", variant: str = "a", segments_in: str = "") -> str:
+    def add_stream(self, folder: str = "hls", variant: str = "a", segments_in: str = "", locked: bool = False) -> str:
         """An HLS stream: a playlist and its segments. `segments_in` puts the segments in a folder of their own, so
-        they can be refused while the playlist is not."""
+        they can be refused while the playlist is not. With `locked` they are encrypted, with a key beside them that the
+        playlist names (AES-128), as many a site's are."""
         target = self.root / folder
         target.mkdir(parents=True, exist_ok=True)
         command = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(self.media[variant]), "-c", "copy", "-f", "hls"]
+        if locked:
+            (target / "segments.key").write_bytes(b"sixteen letters.")
+            (target / "key.info").write_text(f"{self.url(f'{folder}/segments.key')}\n{target / 'segments.key'}\n", encoding="utf-8")
+            command += ["-hls_key_info_file", str(target / "key.info")]
         subprocess.run([*command, "-hls_time", "1", "-hls_playlist_type", "vod", str(target / "index.m3u8")], check=True)
         if segments_in:
             moved = self.root / segments_in

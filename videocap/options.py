@@ -49,7 +49,7 @@ from videocap.config import (
 from videocap import impersonation
 from videocap.page_streams import PLAIN, PageStream
 from videocap.settings import DownloadSettings, JobSpec
-from videocap.sites import is_youtube_url, merge_http_headers
+from videocap.sites import is_youtube_url, merge_http_headers, referer_in
 from videocap.urls import apply_channel_tab, parse_date_filter, parse_time_ranges, url_identity, validate_playlist_items
 
 
@@ -394,14 +394,17 @@ def build_base_options(
     youtube_args = youtube_extractor_args(network, login)
     if youtube_args:
         base_opts["extractor_args"] = {"youtube": youtube_args}
+    request = page_stream.request if page_stream else None
     if impersonate and other_sites and impersonation.ready():
         # yt-dlp's option for the whole run, because its generic extractor's own switch covers only the first request
         # and leaves out a stream's playlist and segments. impersonation.youtube_dl drops it again for a YouTube link.
-        base_opts["impersonate"] = impersonation.any_browser()
+        base_opts["impersonate"] = impersonation.browser_like(request.browser_major) if request else impersonation.any_browser()
     if page_stream and other_sites and not is_youtube_url(page_stream.address):
         # Under the owner's own headers, which build_ydl_options and build_read_options put over these. Never to
         # YouTube, which is asked as it is for a link pasted by itself.
         base_opts["http_headers"] = page_stream.headers()
+        if request and request.cookies:
+            base_opts[impersonation.COOKIES_OPTION] = request.cookies
         if page_stream.pass_query:
             # yt-dlp's own switches for it, each with no value: the query of the address itself is what is passed on.
             add_extractor_args(base_opts, {"generic": {"variant_query": [""], "fragment_query": [""]}})
@@ -437,8 +440,7 @@ REQUEST_YTDLP_KEYS = frozenset(
 
 def owner_referer(extra: ExtraYtDlpOptions) -> str:
     """The Referer the owner typed into 進階 yt-dlp 參數, as --referer or as a header, or "" when there is none."""
-    headers = extra.params.get("http_headers") or {}
-    return next((str(value).strip() for name, value in headers.items() if str(name).lower() == "referer"), "")
+    return referer_in(extra.params.get("http_headers") or {})
 
 
 def apply_extra_ytdlp_options(ydl_opts: dict[str, Any], extra: ExtraYtDlpOptions, only: Optional[frozenset[str]] = None) -> None:

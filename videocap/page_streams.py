@@ -45,7 +45,8 @@ from yt_dlp.utils import extract_attributes
 
 from videocap import impersonation
 from videocap.errors import HUMAN_CHECK, UNREADABLE_LINK, add_overridden_referer_advice, failure_kind, humanize_human_check
-from videocap.sites import host_of, is_private_address, is_private_host, is_youtube_url, link_kind, merge_http_headers
+from videocap.sites import host_of, is_private_address, is_private_host, is_youtube_url, link_kind, merge_http_headers, referer_in
+from videocap.verification import BrowserRequest
 
 
 # How much of a page is read, in pieces of what size, how far past its start one packed script may reach, and how many
@@ -132,7 +133,9 @@ PAGE_STREAM_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它的播
 FRAMED_STREAM_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它的內嵌網頁（{frame}）的播放器腳本裡有串流網址，但無法讀取："
 FRAME_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它的內嵌網頁（{frame}）無法讀取："
 PLAIN_FOUND_BUT_FAILED = "這個網頁沒有直接列出影片，它內嵌的 YouTube 影片無法讀取："
-BROWSER_FOUND_BUT_FAILED = "用瀏覽器在這個網頁找到了影片（{host}），但 App 無法讀取。找到的網址通常有時效，可以再用瀏覽器找一次。原因："
+BROWSER_FOUND_BUT_FAILED = "用瀏覽器在這個網頁找到了影片（{host}），但 App 無法讀取。{how}找到的網址通常有時效，可以再用瀏覽器找一次。原因："
+# In the middle of it, when it is known how the browser asked: a site's refusal is told with a hint to fill in a Referer.
+ASKED_AS_THE_BROWSER = "App 已經照瀏覽器要它的方式要求，不用另外填來源網頁（--referer）。"
 # After a check for a person, which must come first in its message to be told for one.
 CHECK_IS_ELSEWHERE = "被要求驗證的不是你貼的網頁，是它的播放器或內嵌網頁所在的網站（{host}）。"
 TRIED_ALL = "已試過：{tried}，都沒有找到可以下載的影片。"
@@ -164,7 +167,9 @@ class PageStream:
     `pass_query` has a stream's playlists and fragments asked for with the query of `address`, as the players of
     some sites ask, whose playlists list them without the token that the address has.
 
-    `by_browser` says that no reading of the page led here, but a browser in which it was open: see found_by_browser."""
+    `by_browser` says that no reading of the page led here, but a browser in which it was open: see found_by_browser.
+    `request` is how that browser asked for the address, when it told. A player may ask otherwise than its page's
+    address suggests, as one does whose page tells browsers to name no Referer, and its site may serve no one else."""
 
     page_url: str
     address: str
@@ -176,12 +181,16 @@ class PageStream:
     route: tuple[str, ...] = ()
     pass_query: bool = False
     by_browser: bool = False
+    request: Optional[BrowserRequest] = None
 
     def headers(self) -> dict[str, str]:
-        """What a browser sends with every request for the address: the document that asked for it as the Referer,
-        written as a browser writes it (the whole address to that document's own site, only the site to any other),
-        and, to another site, the Origin the request comes from. That is for a player's request for its stream: a
-        browser's own request for a page that another embeds names no Origin."""
+        """What a browser sends with every request for the address: what one did send, when that was seen, and else what
+        it would by the usual rules. That is the document that asked for it as the Referer, written as a browser writes
+        it (the whole address to that document's own site, only the site to any other), and, to another site, the Origin
+        the request comes from. That is for a player's request for its stream: a browser's own request for a page that
+        another embeds names no Origin."""
+        if self.request and self.request.headers:
+            return dict(self.request.headers)
         page, target = urlsplit(self.referer or self.page_url), urlsplit(self.address)
         origin = f"{page.scheme}://{page.netloc}"
         if (page.scheme, page.netloc.lower()) == (target.scheme, target.netloc.lower()):
@@ -216,7 +225,7 @@ class PageStream:
         if self.kind == PLAIN:
             return PLAIN_FOUND_BUT_FAILED
         if self.by_browser:
-            return BROWSER_FOUND_BUT_FAILED.format(host=host_of(self.address))
+            return BROWSER_FOUND_BUT_FAILED.format(host=host_of(self.address), how=ASKED_AS_THE_BROWSER if self.request else "")
         if not self.frame:
             return PAGE_STREAM_FOUND_BUT_FAILED
         return (FRAME_FOUND_BUT_FAILED if self.kind == FRAME else FRAMED_STREAM_FOUND_BUT_FAILED).format(frame=host_of(self.frame))
@@ -578,8 +587,7 @@ class StreamSearch:
         # Whether the page itself gave its text, which is what tells a page with nothing to follow from one not read.
         self.page_read = False
         # The Referer the owner typed, which is sent in place of any that the search works out.
-        headers = self.ydl_opts.get("http_headers") or {}
-        self.owner_referer = next((str(value).strip() for name, value in headers.items() if str(name).lower() == "referer"), "")
+        self.owner_referer = referer_in(self.ydl_opts.get("http_headers") or {})
         self.proxied = goes_through_a_proxy(self.ydl_opts)
         self.started = time.monotonic()
         self.reading_seconds = 0.0
@@ -792,7 +800,7 @@ class StreamSearch:
                 chosen = Failure(page_error)
         error = chosen.error
         if chosen.tried and chosen.tried.stream.kind != PLAIN:
-            error = add_overridden_referer_advice(error, self.owner_referer, chosen.tried.stream.headers()["Referer"])
+            error = add_overridden_referer_advice(error, self.owner_referer, referer_in(chosen.tried.stream.headers()))
         if self.out_of_time:
             error = f"{error}\n\n{OUT_OF_TIME_AFTER.format(tried=tried_names) if tried_names else OUT_OF_TIME}"
         return replace(chosen, error=error)

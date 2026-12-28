@@ -20,10 +20,10 @@ import pytest
 
 import videocap.browser_pages as browser_pages
 import videocap.verification as verification
-from fake_pages import AIM, FakePage, Refused, Silence, told, video
+from fake_pages import AGENT, AIM, FakePage, Refused, Silence, asking, told, video
 from test_verification import fake_browser, profiles_left
 from videocap.browser_pages import Document, Lead, OpenPage, Sight, Video, leads, look, read_document
-from videocap.verification import Browser, DevToolsError, NoAnswer, SiteCookie, VerifiedSession
+from videocap.verification import Browser, BrowserRequest, DevToolsError, NoAnswer, SiteCookie, VerifiedSession
 
 
 PAGE = "https://site.example/watch/1"
@@ -267,7 +267,7 @@ class Watched:
     ) -> None:
         self.page = FakePage(list(steps), clock)
         self.sight = Sight()
-        opened = OpenPage(Connection(self.page, clock))  # type: ignore[arg-type]
+        opened = self.browser_page = OpenPage(Connection(self.page, clock))  # type: ignore[arg-type]
         opened.open(PAGE)
         self.began = clock.now
         try:
@@ -715,6 +715,141 @@ def test_a_window_that_is_closed_ends_the_look_and_is_no_failure(clock: Clock) -
     assert watched.seconds < 3 and watched.presses == 0
 
 
+# How the player asked for its stream
+
+
+def asked_of(clock: Clock, *events: dict[str, Any]) -> OpenPage:
+    """A page as the browser has it that told this as the page was opened."""
+    page = OpenPage(Connection(FakePage([{**PLAYING, "tells": events}], clock), clock))  # type: ignore[arg-type]
+    page.open(PAGE)
+    page.hear()
+    return page
+
+
+def headers_told(page: OpenPage, address: str = MASTER, partly: bool = False) -> Optional[dict[str, str]]:
+    request = page.request_for(address, partly)
+    return None if request is None else dict(request.headers)
+
+
+def test_how_a_player_asked_for_its_stream_is_known_as_it_went_out(clock: Clock) -> None:
+    went_out = {
+        ":authority": "cdn.example", ":method": "GET", "accept": "*/*", "accept-encoding": "gzip, br", "cookie": "seen=secret; b=2", "if-none-match": "x",
+        "origin": "https://player.example", "priority": "u=1, i", "range": "bytes=0-", "user-agent": AGENT, "x-key": "of-the-player",
+        "X-KL-Ajax-Request": "Ajax_Request",
+    }  # fmt: skip
+    cookie = {"name": "seen", "value": "secret", "domain": "cdn.example", "path": "/", "expires": -1, "httpOnly": True, "secure": True}
+    cookies = [{"cookie": cookie, "blockedReasons": []}, {"cookie": {**cookie, "name": "kept-back"}, "blockedReasons": ["SameSiteLax"]}]
+    asked = asking(MASTER, PLAYER, went_out, {"Referer": "", "x-key": "of-the-player"}, cookies)
+    # Told in either order.
+    for events in (asked, asked[::-1]):
+        request = asked_of(clock, *events).request_for(MASTER + "#t=1")
+        # Without what is of the one request alone, or of the connection, or for an antivirus on this machine; and the
+        # cookies apart, but for what was not sent.
+        assert request is not None
+        assert request.headers == (("accept", "*/*"), ("origin", "https://player.example"), ("user-agent", AGENT), ("x-key", "of-the-player"))
+        assert request.cookies == (SiteCookie("seen", "secret", "cdn.example", "/", None, True, True),) and request.browser_major == 157
+        # Nor does printing it show a key.
+        assert "secret" not in repr(request) and "of-the-player" not in repr(request)
+
+
+def test_only_what_may_be_a_video_is_remembered(clock: Clock) -> None:
+    said = {"User-Agent": AGENT}
+    others = [
+        # A browser asks a site first whether a page may ask it, and that is not the asking.
+        *asking(MASTER, PLAYER, said, kind="Preflight", method="OPTIONS", number="1"),
+        *asking(MASTER, PLAYER, said, method="POST", number="2"),
+        *asking("https://cdn.example/cover.jpg", PLAYER, said, kind="Image", number="3"),
+    ]
+    page = asked_of(clock, *others)
+    assert page.request_for(MASTER) is None and page.request_for(MASTER, partly=True) is None and page.asked == {}
+    # What went out for them may be told before what they were for, and is not kept for ever.
+    many = [event for number in range(browser_pages.UNKNOWN_LIMIT + 50) for event in asking("https://cdn.example/a.jpg", PLAYER, said, kind="Image", number=str(number))]
+    assert len(asked_of(clock, *many).went_out) == browser_pages.UNKNOWN_LIMIT
+    # A playlist is one however it is asked for, and a script or a <video> may ask for anything.
+    page = asked_of(clock, *asking(MASTER, PLAYER, said, kind="Other"), *asking(FILE, PAGE, said, kind="Media"), *asking("https://cdn.example/list.txt", PLAYER, said, kind="Fetch"))
+    assert all(headers_told(page, address) == said for address in (MASTER, FILE, "https://cdn.example/list.txt"))
+
+
+def test_the_last_time_that_the_browser_told_all_of_counts(clock: Clock) -> None:
+    page = asked_of(
+        clock,
+        *asking(MASTER, PLAYER, {"User-Agent": "the first"}, number="1"),
+        *asking(MASTER, PLAYER, {"User-Agent": "the second"}, number="2"),
+        *asking(MASTER, PLAYER, None, {"User-Agent": "the third"}, number="3"),
+        *asking(LOW, PLAYER, {"User-Agent": "another's"}, number="4"),
+    )
+    assert headers_told(page) == {"User-Agent": "the second"}
+
+
+def test_what_the_browser_answers_itself_is_known_by_what_the_page_had_it_say(clock: Clock) -> None:
+    said = {"Referer": "", "User-Agent": AGENT, "X-Key": "of-the-player"}
+    page = asked_of(clock, *asking(MASTER, PLAYER, said=said))
+    assert headers_told(page) is None
+    # With what it adds itself; and a Referer that it tells of as empty is one that is not sent.
+    assert headers_told(page, partly=True) == {"Accept": "*/*", "User-Agent": AGENT, "X-Key": "of-the-player", "Origin": "https://player.example"}
+    # To the page's own site it names no Origin.
+    own = "https://player.example/list.m3u8"
+    assert "Origin" not in (headers_told(asked_of(clock, *asking(own, PLAYER, said=said)), own, partly=True) or {"Origin": ""})
+
+
+def test_a_request_that_is_sent_on_is_known_by_the_address_that_the_player_asked_for(clock: Clock) -> None:
+    behind = "https://other.example/x"
+    page = asked_of(clock, *asking(MASTER, PLAYER, {"Origin": "https://player.example"}, number="1"), *asking(behind, PLAYER, {"Origin": "null"}, kind="Other", number="1"))
+    assert headers_told(page) == {"Origin": "https://player.example"} and headers_told(page, behind) == {"Origin": "null"}
+
+
+def test_a_player_that_was_not_seen_to_ask_is_had_to_ask_once_more(clock: Clock) -> None:
+    watched = Watched(clock, BEFORE, PLAYING)
+    page = watched.browser_page
+    # In the page that the player is in, and for the stream alone: the page itself is no stream.
+    for _ in range(2):
+        page.learn_requests(watched.sight)
+        assert watched.page.asked_again == [(PLAYER, MASTER, "cors")] and headers_told(page) == {"User-Agent": AGENT}
+        scripts = [params["expression"] for params in watched.page.asked_for("Runtime.evaluate") if params["expression"].startswith("/* ask */")]
+        assert scripts and all(MASTER in script for script in scripts)
+    # A <video> asks for its own source as no script does.
+    watched = Watched(clock, {"page": told(PAGE, video(FILE, 900, playing=True))})
+    watched.browser_page.learn_requests(watched.sight)
+    assert watched.page.asked_again == [(PAGE, FILE, "no-cors")]
+    # And one that was seen to ask is not had to.
+    watched = Watched(clock, {**PLAYING, "tells": asking(MASTER, PLAYER, {"User-Agent": "the player's"})})
+    watched.browser_page.learn_requests(watched.sight)
+    assert watched.page.asked_again == [] and headers_told(watched.browser_page) == {"User-Agent": "the player's"}
+
+
+def test_a_browser_that_does_not_tell_how_it_asks_is_not_waited_for_long(clock: Clock) -> None:
+    watched = Watched(clock, {**PLAYING, "asks": None})
+    began = clock.now
+    watched.browser_page.learn_requests(watched.sight)
+    assert browser_pages.ASK_SECONDS <= clock.now - began < browser_pages.ASK_SECONDS + 1 and headers_told(watched.browser_page) is None
+    # Nor are the embedded pages whose scripts leave them no time to answer, which are most often advertisements.
+    silent = [embedded(f"https://ads.example/{number}", silent=True) for number in range(4)]
+    watched = Watched(clock, {**PLAYING, "embedded": [*silent, *PLAYING["embedded"]]})
+    began = clock.now
+    watched.browser_page.learn_requests(watched.sight)
+    assert clock.now - began < browser_pages.BRIEF_ANSWER_SECONDS and headers_told(watched.browser_page) == {"User-Agent": AGENT}
+    # A page that is gone by then asks for nothing.
+    watched.page.steps.append({"page": told(PAGE)})
+    watched.page.go_on()
+    watched.page.asked_again.clear()
+    watched.browser_page.learn_requests(watched.sight)
+    assert watched.page.asked_again == []
+
+
+def test_a_page_is_waited_for_longer_than_what_it_embeds_as_the_browser_starts(clock: Clock) -> None:
+    asked: list[tuple[str, Optional[float]]] = []
+
+    class Noting(Connection):
+        def call(self, method: str, params: Optional[dict[str, Any]] = None, session: str = "", timeout: Optional[float] = None) -> dict[str, Any]:
+            asked.append((method, timeout))
+            return super().call(method, params, session, timeout)
+
+    page = OpenPage(Noting(FakePage([PLAYING], clock), clock))  # type: ignore[arg-type]
+    page.open(PAGE)
+    page.documents()
+    assert [timeout for method, timeout in asked if method == "Network.enable"] == [browser_pages.OPEN_SECONDS, browser_pages.BRIEF_ANSWER_SECONDS]
+
+
 # The browser
 
 
@@ -833,6 +968,34 @@ def test_a_window_is_a_browser_with_a_window_that_is_not_told_how_to_introduce_i
     assert int(port) > 0
     # Nor is it asked how it names itself, which is what a browser without a window is for.
     assert "Browser.getVersion" not in [json.loads(line)[0] for line in calls.read_text(encoding="utf-8").splitlines()]
+
+
+def test_what_a_look_found_comes_with_how_it_was_asked_for(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    said = {"Origin": "https://player.example", "User-Agent": AGENT}
+    seen = {**PLAYING, "tells": asking(MASTER, PLAYER, said)}
+    fake_browser(tmp_path, monkeypatch, steps=[BEFORE, seen])
+    # For the stream, and not for the page that its player is in.
+    assert look(PAGE, chosen_browser()).requests == {MASTER: BrowserRequest(tuple(said.items()))}
+    # The page asks once more when it was not seen, and what the browser answers itself is known by what it was had to say.
+    fake_browser(tmp_path, monkeypatch, steps=[BEFORE, PLAYING])
+    assert look(PAGE, chosen_browser()).requests == {MASTER: BrowserRequest((("User-Agent", AGENT),))}
+    fake_browser(tmp_path, monkeypatch, steps=[BEFORE, {**PLAYING, "asks": None}])
+    assert look(PAGE, chosen_browser()).requests == {MASTER: BrowserRequest((("Accept", "*/*"), ("Origin", "https://player.example")))}
+    # A look that is told to stop has it ask for nothing.
+    calls = tmp_path / "calls.jsonl"
+    fake_browser(tmp_path, monkeypatch, steps=[PLAYING], call_log=str(calls))
+    began = time.monotonic()
+    look(PAGE, chosen_browser(), should_stop=lambda: calls.exists() and "/* look */" in calls.read_text(encoding="utf-8") and time.monotonic() - began > 0)
+    assert "/* ask */" not in calls.read_text(encoding="utf-8") and profiles_left() == []
+
+
+def test_a_window_that_is_closed_as_soon_as_the_video_plays_was_seen_all_the_same(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    said = {"Origin": "https://player.example", "User-Agent": AGENT}
+    # Its owner is quicker than the look, which waits for what may follow.
+    monkeypatch.setattr(browser_pages, "SETTLE_SECONDS", 30.0)
+    fake_browser(tmp_path, monkeypatch, steps=[{**PLAYING, "tells": asking(MASTER, PLAYER, said)}], exit_after=1.5)
+    sight = look(PAGE, chosen_browser(), window=True)
+    assert [lead.address for lead in sight.leads()] == [MASTER, PLAYER] and sight.requests == {MASTER: BrowserRequest(tuple(said.items()))} and profiles_left() == []
 
 
 def test_a_window_that_cannot_open_the_page_or_does_not_answer_is_a_failure(quick: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -975,11 +1138,14 @@ class LocalPages:
         pages: dict[str, tuple[str, str]] = {}
         guarded: dict[str, str] = {}
         asked: list[str] = []
+        # What each request for a path said, names in lower case.
+        said: dict[str, list[dict[str, str]]] = {}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 path = self.path.partition("?")[0]
                 asked.append(path)
+                said.setdefault(path, []).append({name.lower(): value for name, value in self.headers.items()})
                 kind, text = pages.get(path, ("", ""))
                 refused = path in guarded and "passed=yes" not in (self.headers.get("Cookie") or "")
                 if refused:
@@ -1002,7 +1168,7 @@ class LocalPages:
             def log_message(self, *args: object) -> None:
                 pass
 
-        self.pages, self.guarded, self.asked = pages, guarded, asked
+        self.pages, self.guarded, self.asked, self.said = pages, guarded, asked, said
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.address = f"http://{host}:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1049,6 +1215,16 @@ async function feed(video, playlist, seconds) {
 """
 
 
+def said_of(sight: Sight, address: str) -> dict[str, str]:
+    """How the browser asked for this address, by its own account."""
+    return {name.lower(): value for name, value in sight.requests[address].headers}
+
+
+def said_to(site: LocalPages, path: str) -> dict[str, str]:
+    """What the first request for this path said, without what is of the one request alone."""
+    return {name: value for name, value in site.said[path][0].items() if name not in ("host", "connection", "accept-encoding", "cookie", "range")}
+
+
 @pytest.mark.browser
 def test_a_real_browser_finds_the_stream_that_a_press_of_play_brings(two_sites: tuple[LocalPages, LocalPages], real_browser: Browser) -> None:
     """Needs Chrome, Edge or Brave on this machine, which is run without a window: pytest -m browser."""
@@ -1084,7 +1260,9 @@ def test_a_real_browser_finds_the_stream_that_a_press_of_play_brings(two_sites: 
     # A dialog, a download and an advertisement took a press each, and the player that the fourth brought the fifth.
     assert sight.leads() == [Lead(playlist, embed, seconds=7200, certain=True), Lead(embed, f"{site.address}/", True, 7200)]
     assert sight.presses == 5 and sight.documents[page].title == "A film" and "/offer" in player.asked and "/setup.exe" in site.asked
-    assert profiles_left() == []
+    # And how the player asked for it, which was once.
+    assert said_of(sight, playlist) == said_to(player, "/secret/list.txt") and said_of(sight, playlist)["referer"] == embed
+    assert player.asked.count("/secret/list.txt") == 1 and profiles_left() == []
 
 
 @pytest.mark.browser
@@ -1110,6 +1288,26 @@ def test_a_real_browser_presses_the_player_and_neither_a_check_nor_a_preview(two
     check = site.add("/check", f"<title>Just a moment...</title>{STYLE}<script>window._cf_chl_opt = {{}}; onclick = () => fetch('/wrong');</script><div class=player><div class=play></div></div>")
     sight = look(check, real_browser)
     assert sight.check() == check and sight.presses == 0 and sight.leads() == [] and "/wrong" not in site.asked
+
+
+@pytest.mark.browser
+def test_a_real_browser_tells_how_a_player_asked_that_was_quicker_than_the_look(quick: None, two_sites: tuple[LocalPages, LocalPages], real_browser: Browser) -> None:
+    """Needs Chrome, Edge or Brave on this machine, which is run without a window: pytest -m browser."""
+    site, player = two_sites
+    playlist = site.add("/master.m3u8", "#EXTM3U\n", "application/vnd.apple.mpegurl")
+    # A page of another site, which is one of its own to the browser, and which asks for its stream as soon as it is there.
+    embed = player.add(
+        "/e/1",
+        f"""<!doctype html><meta name="referrer" content="no-referrer">{STYLE}<video style="width:800px;height:450px"></video><script>{FEED}
+        feed(document.querySelector("video"), "{playlist}", 900);</script>""",
+    )
+    page = site.add("/watch", f"<!doctype html>{STYLE}<iframe src='{embed}' width=800 height=450></iframe>")
+    sight = look(page, real_browser)
+    assert sight.leads()[0] == Lead(playlist, embed, seconds=900, certain=True)
+    # Whether it was seen or had to be asked for once more, it is what the site was told by the player itself.
+    said = said_of(sight, playlist)
+    assert said == said_to(site, "/master.m3u8") and "referer" not in said and said["origin"] == player.address and "HeadlessChrome" not in said["user-agent"]
+    assert profiles_left() == []
 
 
 PAGE_WITH_A_GATE = """<!doctype html><title>A film</title><style>body{margin:0}.video-player{width:800px;height:450px}.responsive-player{position:relative;width:800px;height:450px}

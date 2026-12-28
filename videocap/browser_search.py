@@ -5,7 +5,8 @@ themselves: the app only watches, and says what it sees. Or without a window, wh
 some sites refuse, since the browser says of itself that a program runs it. Both are a look of videocap.browser_pages.
 
 What was found is handed to every later search of that page (see page_streams.found_by_browser): the page's link is
-then inspected and downloaded as any other, from the stream that its own player asked for."""
+then inspected and downloaded as any other, from the stream that its own player asked for, and with what the browser
+said as it asked: some sites serve a stream only to who asks just so."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import threading
 from dataclasses import dataclass
 from typing import Optional
 
+from videocap import impersonation
 from videocap.browser_pages import FOUND_SO_FAR, LOOK_SECONDS, WINDOW_SECONDS, Sight, look, may_be_looked_at, shown_length
 from videocap.page_streams import FRAME, PLAIN, STREAM, PageStream, found_by_browser
 from videocap.sites import host_of, is_youtube_url
@@ -67,7 +69,10 @@ def streams_of(sight: Sight, page_url: str) -> list[PageStream]:
         elif lead.is_page:
             streams.append(PageStream(page_url, lead.address, title, referer=lead.document, kind=FRAME, frame=lead.address))
         else:
-            streams.append(PageStream(page_url, lead.address, title, referer=lead.document, kind=STREAM, frame=lead.document if holder and holder.embedded else ""))
+            # YouTube's own servers get nothing of a browser's, whatever page plays from them.
+            request = None if impersonation.goes_to_youtube(lead.address) else sight.requests.get(lead.address)
+            frame = lead.document if holder and holder.embedded else ""
+            streams.append(PageStream(page_url, lead.address, title, referer=lead.document, kind=STREAM, frame=frame, request=request))
     return streams
 
 

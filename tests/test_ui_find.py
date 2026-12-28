@@ -21,7 +21,7 @@ from conftest import needs_ffmpeg
 from offline_web import LocalSite, new_site_fixture, web_media_fixture  # noqa: F401
 from offline_youtube import duration_of
 from test_browser_pages import STYLE, real_browser_fixture  # noqa: F401
-from test_page_streams import NO_VIDEO, download, inspect, pair
+from test_page_streams import NO_VIDEO, download, inspect
 from test_ui_verification import PAGE, WANTS_A_PERSON, button, download_page, failed_job, isolated_app, labels, report, run_page, run_results, texts  # noqa: F401
 from test_verification import profiles_left
 from videocap.errors import humanize_ytdlp_error
@@ -229,7 +229,8 @@ def test_a_job_that_did_not_fail_has_no_such_button() -> None:
 
 def script_built_player(page_site: LocalSite, player_site: LocalSite, stream: str, by_itself: bool) -> str:
     """A page whose player a press of play brings, on another site and with a play button of its own, whose press has it
-    ask for its stream. `by_itself`, the page presses both, as whoever is at a window would."""
+    ask for its stream. That player's page has browsers name no Referer. `by_itself`, the page presses both, as whoever is
+    at a window would."""
     start = f"""async function start() {{
       document.querySelector(".player").innerHTML = '<video style="width:800px;height:450px"></video>';
       await fetch("{stream}", {{mode: "no-cors"}});
@@ -241,7 +242,8 @@ def script_built_player(page_site: LocalSite, player_site: LocalSite, stream: st
     pressed = "setTimeout(() => document.querySelector('.play').click(), 1000);" if by_itself else ""
     button = f'{STYLE}<div class="player"><div class="play"></div></div>'
     # It fills its frame, as a player does that is made to be embedded.
-    (player_site.root / "e.html").write_text(f"<!doctype html>{button}<script>{start} document.querySelector('.play').onclick = start; {pressed}</script>", encoding="utf-8")
+    policy = '<meta name="referrer" content="no-referrer">'
+    (player_site.root / "e.html").write_text(f"<!doctype html>{policy}{button}<script>{start} document.querySelector('.play').onclick = start; {pressed}</script>", encoding="utf-8")
     embed = player_site.url("e.html")
     # Not written as an <iframe> anywhere in the page's text, where the app would find it without any browser.
     frame = f"const frame = document.createElement('iframe'); Object.assign(frame, {{src: '{embed}', width: 800, height: 450}}); document.querySelector('.player').replaceChildren(frame);"
@@ -267,10 +269,9 @@ def test_the_whole_way_from_a_page_without_a_video_to_its_file(
     """Needs Chrome, Edge or Brave on this machine, which is run without a window for either button: pytest -m browser."""
     monkeypatch.setattr(browser_pages, "WINDOW_ARGUMENTS", ("--headless=new", "--window-size=1280,900"))
     monkeypatch.setattr(browser_search, "find_browser", lambda: real_browser)
-    # The stream is served to the player's own page alone.
-    player_site, stream_site = pair(new_site)
-    page_site = new_site()
-    url = script_built_player(page_site, player_site, stream_site.add_stream("referred/hls"), by_itself=label == WINDOW_LABEL)
+    # The stream is served only to who asks for it just as the player did, that is, as the browser that it ran in.
+    page_site, player_site, stream_site = new_site(), new_site(), new_site()
+    url = script_built_player(page_site, player_site, stream_site.add_stream("as-first-asked/hls"), by_itself=label == WINDOW_LABEL)
     folder = tmp_path / "saved"
     app = run_page("download", settings_loaded=True, keep_url_input=url, last_reports=[{"url": url, "error": inspect(url, folder)["error"]}])
     assert BOTH <= set(labels(app))

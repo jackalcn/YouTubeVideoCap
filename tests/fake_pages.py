@@ -14,6 +14,9 @@ A step is a JSON object:
   errors     what the browser tells of errors in the page once it was asked to begin telling, with what there was until
              then: each the name of an event and its parameters
   refused    addresses that the page, or one in it, then asks for and is answered with a check for a person
+  tells      what else the browser tells of its own accord by then, such as how something was asked for: see asking
+  asks       what goes out when the page is had to ask for its stream once more, or null when the browser answers that
+             itself
   again      true: the page itself is answered with a check once more, as when a site does not accept the one before
   popup      true: something was opened in front of the page, which takes every press until it is closed and the page is
              brought back. Or the address that it was opened at
@@ -29,6 +32,7 @@ import time
 from typing import Any
 
 
+AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 AIM = {"x": 500, "y": 300, "playing": False, "frame": None, "target": "div.play-button 80×80", "hit": "div.play-button 80×80"}
 PAGE_TARGET = "page-1"
 
@@ -61,6 +65,17 @@ def answered(address: str, checked: bool, kind: str, frame: str = PAGE_TARGET) -
     return {"method": "Network.responseReceived", "params": {"type": kind, "frameId": frame, "response": response}}
 
 
+def asking(address: str, document: str, went_out: Any = None, said: Any = None, cookies: Any = (), kind: str = "XHR", method: str = "GET", number: str = "") -> list[dict[str, Any]]:
+    """What a browser tells of a request for this address by this page: what the page had it say, and then, unless it
+    answers that itself, what went out, with the cookies that it had for it."""
+    request = {"url": address, "method": method, "headers": said or {}}
+    number = number or address
+    events = [{"method": "Network.requestWillBeSent", "params": {"requestId": number, "type": kind, "documentURL": document, "request": request}}]
+    if went_out is not None:
+        events.append({"method": "Network.requestWillBeSentExtraInfo", "params": {"requestId": number, "headers": went_out, "associatedCookies": list(cookies)}})
+    return events
+
+
 class FakePage:
     def __init__(self, steps: list[dict[str, Any]], clock: Any = time) -> None:
         self.steps = steps
@@ -80,6 +95,8 @@ class FakePage:
         self.events: list[dict[str, Any]] = []
         self.telling: set[str] = set()
         self.tells_answers = False
+        # Each time a page was had to ask for its stream once more: the page, the stream, and how.
+        self.asked_again: list[tuple[str, str, str]] = []
         # At none of them yet: a browser starts with an empty page.
         self.at = -1
 
@@ -100,7 +117,7 @@ class FakePage:
             if inside["address"] not in around:
                 answers.append(answered(inside["address"], inside["checked"], "Document", inside["address"]))
         if self.tells_answers:
-            self.events += answers
+            self.events += [*self.step.get("tells", []), *answers]
         for account in self.telling:
             self.tell_errors(account)
         self.dialog = bool(self.step.get("dialog"))
@@ -172,6 +189,12 @@ class FakePage:
                 value = self.contexts[params["contextId"] - 1]
             elif asked.startswith("/* describe */"):
                 value = self.step.get("describe", {})
+            elif asked.startswith("/* ask */"):
+                document, address, how = json.loads(asked[asked.rindex("})(") + 3 : -1])
+                value = self.contexts[params["contextId"] - 1]["address"] == document
+                if value:
+                    self.asked_again.append((document, address, how))
+                    self.events += asking(address, document, self.step.get("asks", {"User-Agent": AGENT}))
             else:
                 value = self.step.get("aim", AIM)
             if value == "gone":

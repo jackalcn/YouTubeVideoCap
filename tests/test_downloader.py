@@ -407,12 +407,15 @@ def test_what_a_download_writes_of_a_video_leaves_the_cookies_out_and_keeps_ever
     import yt_dlp
 
     # Saved files with the cookies a login or a passed check gave are in tests/test_verification.py.
-    info = {"id": "x", "title": "標題", "cookies": "SID=secret", "formats": [{"url": "u", "cookies": "SID=secret", "height": 360}]}
+    said = {"User-Agent": "a browser", "Accept": "*/*", "Accept-Language": "zh-TW", "Referer": "https://site.example/", "origin": "https://site.example", "Sec-Fetch-Mode": "cors"}
+    # A site's own player may say a key of its viewer's too.
+    headers = {**said, "Authorization": "Bearer secret", "X-Key": "secret"}
+    info = {"id": "x", "title": "標題", "cookies": "SID=secret", "formats": [{"url": "u", "cookies": "SID=secret", "height": 360, "http_headers": headers}]}
     written = writing_no_cookies(yt_dlp.YoutubeDL).sanitize_info(info, True)
     assert "secret" not in json.dumps(written)
-    assert written["title"] == "標題" and written["formats"] == [{"url": "u", "height": 360}]
+    assert written["title"] == "標題" and written["formats"] == [{"url": "u", "height": 360, "http_headers": said}]
     # Only what is written loses them: the info yt-dlp keeps is its own.
-    assert info["cookies"] == info["formats"][0]["cookies"] == "SID=secret"
+    assert info["cookies"] == info["formats"][0]["cookies"] == "SID=secret" and info["formats"][0]["http_headers"] == headers
 
 
 def test_collector_only_lists_files_that_exist(tmp_path: Path) -> None:

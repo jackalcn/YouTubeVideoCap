@@ -25,8 +25,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -208,6 +208,41 @@ class SiteCookie:
         )
 
 
+def cookie_told(raw: Mapping[str, Any]) -> SiteCookie:
+    """A cookie as the browser tells of it."""
+    expires = raw.get("expires")
+    return SiteCookie(
+        name=str(raw.get("name", "")),
+        value=str(raw.get("value", "")),
+        domain=str(raw.get("domain", "")),
+        path=str(raw.get("path", "/")),
+        expires=float(expires) if isinstance(expires, (int, float)) and expires > 0 else None,
+        secure=bool(raw.get("secure")),
+        http_only=bool(raw.get("httpOnly")),
+    )
+
+
+def chrome_major(user_agent: str) -> Optional[int]:
+    """The version of the Chrome-based browser that names itself so, or None."""
+    match = CHROME_VERSION_RE.search(user_agent)
+    return int(match.group(1)) if match else None
+
+
+@dataclass(frozen=True)
+class BrowserRequest:
+    """How a browser asked for something, for the app to ask for it in the same way. `headers` is what it said, as (name,
+    value) pairs in its own order, without what is of the one request alone. The cookies that it sent are apart from
+    them, since each goes to its own site and no other. Neither shows when this is printed: a site's player may send a
+    key of its own among the headers."""
+
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    cookies: tuple[SiteCookie, ...] = field(default=(), repr=False)
+
+    @property
+    def browser_major(self) -> Optional[int]:
+        return next((chrome_major(value) for name, value in self.headers if name.lower() == "user-agent"), None)
+
+
 @dataclass(frozen=True)
 class VerifiedSession:
     """What a browser was given by a site whose check its owner passed, and how it introduced itself."""
@@ -240,8 +275,7 @@ class VerifiedSession:
 
     @property
     def browser_major(self) -> Optional[int]:
-        match = CHROME_VERSION_RE.search(self.user_agent)
-        return int(match.group(1)) if match else None
+        return chrome_major(self.user_agent)
 
 
 class VerifiedSites:
@@ -484,21 +518,8 @@ def client_hints(devtools: DevTools) -> tuple[tuple[str, str], ...]:
 
 def site_cookies(devtools: DevTools, host: str) -> tuple[SiteCookie, ...]:
     """The browser's cookies that the site at this host is sent, and no others."""
-    found = []
-    for raw in devtools.call("Storage.getCookies").get("cookies", []):
-        expires = raw.get("expires")
-        cookie = SiteCookie(
-            name=str(raw.get("name", "")),
-            value=str(raw.get("value", "")),
-            domain=str(raw.get("domain", "")),
-            path=str(raw.get("path", "/")),
-            expires=float(expires) if isinstance(expires, (int, float)) and expires > 0 else None,
-            secure=bool(raw.get("secure")),
-            http_only=bool(raw.get("httpOnly")),
-        )
-        if cookie.name and cookie.applies_to(host):
-            found.append(cookie)
-    return tuple(found)
+    cookies = (cookie_told(raw) for raw in devtools.call("Storage.getCookies").get("cookies", []))
+    return tuple(cookie for cookie in cookies if cookie.name and cookie.applies_to(host))
 
 
 def capture(devtools: DevTools, host: str, browser: str) -> VerifiedSession:
