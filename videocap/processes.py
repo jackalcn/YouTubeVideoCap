@@ -199,7 +199,8 @@ def end_process_tree(process: subprocess.Popen[Any], timeout: float = 10.0) -> N
 
 def remove_when_released(path: Path, timeout: float = 3.0) -> bool:
     """Deletes a file or folder a process that was just killed may still hold. Windows keeps the handle open for a
-    moment after the process ends, and a delete in that moment fails with "being used by another process"."""
+    moment after the process ends, and a delete in that moment fails with "being used by another process"; or with "not
+    empty", for a folder that one of its processes still wrote to as it was emptied. Returns whether it is gone."""
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -208,9 +209,7 @@ def remove_when_released(path: Path, timeout: float = 3.0) -> bool:
             else:
                 path.unlink(missing_ok=True)
             return True
-        except PermissionError:
+        except OSError:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.1)
-        except OSError:
-            return False

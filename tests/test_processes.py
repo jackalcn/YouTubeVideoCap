@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -183,6 +184,29 @@ def test_ending_a_process_also_ends_what_it_started(tmp_path: Path) -> None:
     finally:
         if launcher.poll() is None:
             launcher.kill()
+
+
+def test_a_folder_is_removed_though_what_used_it_takes_a_moment_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / "profile"
+    folder.mkdir()
+    (folder / "cookies").write_text("x", encoding="utf-8")
+    plain = shutil.rmtree
+    # A file still open, one that went away by itself just then, and one that was written as the folder was emptied.
+    troubles = [PermissionError(13, "in use"), FileNotFoundError(2, "gone"), OSError(41, "not empty")]
+
+    def rmtree(path: Path) -> None:
+        if troubles:
+            raise troubles.pop(0)
+        plain(path)
+
+    monkeypatch.setattr(processes.shutil, "rmtree", rmtree)
+    assert processes.remove_when_released(folder) and not folder.exists() and troubles == []
+    # What is not there is gone, and what stays in use is given up in time.
+    assert processes.remove_when_released(folder)
+    folder.mkdir()
+    troubles += [OSError(41, "not empty")] * 1000
+    began = time.monotonic()
+    assert not processes.remove_when_released(folder, timeout=0.3) and folder.exists() and 0.3 <= time.monotonic() - began < 3
 
 
 @pytest.mark.parametrize("kind, expected", [(0, False), (1, False), (2, True), (3, False)], ids=["not told", "all alike", "as administrator", "as usual"])
