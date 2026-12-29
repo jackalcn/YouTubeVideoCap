@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Optional
 
 
-APP_NAME = "YouTube影片下載平台"
+# After 萬劍歸宗, a swordsman's ultimate move in a wuxia comic: every video, whatever its site, comes home to one place.
+APP_NAME = "萬影歸宗"
 APP_VERSION = "v2026.12.30.1"
 APP_UPDATED_AT = "2026-12-30"
 DEPLOY_VERIFY_MIN_COMMIT = "7f71b98"

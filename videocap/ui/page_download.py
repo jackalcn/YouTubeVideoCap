@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 import streamlit as st
 
 from videocap.config import (
+    APP_NAME,
     CLOUD_ABANDON_AFTER_SECONDS,
     CLOUD_MAX_INSPECT_LINKS,
     LOCAL_MAX_INSPECT_LINKS,
@@ -76,7 +77,8 @@ INCLUDE_PAGES_FOR_KEY = "keep_include_pages_for"
 LISTED_LINKS = 10
 VISITOR_PLACEHOLDER = "每行一個，或直接貼上包含連結的整段文字\nhttps://www.youtube.com/watch?v=...\nhttps://www.youtube.com/playlist?list=...\n@頻道代號"
 OWNER_PLACEHOLDER = f"{VISITOR_PLACEHOLDER}\nhttps://vimeo.com/...\nhttps://example.com/video.mp4"
-VISITOR_LINK_HINT = "支援影片、Shorts、播放清單與頻道連結，也可以直接貼影片 ID 或 @頻道代號。"
+# The page's title does not say which site, so a visitor is told here what this host downloads from.
+VISITOR_LINK_HINT = "這個主機只能下載 YouTube：支援影片、Shorts、播放清單與頻道連結，也可以直接貼影片 ID 或 @頻道代號。"
 OWNER_LINK_HINT = (
     "支援 YouTube 的影片、Shorts、播放清單與頻道連結（也可以直接貼影片 ID 或 @頻道代號），"
     "以及其他影片網站的連結和 .mp4、.webm、.m3u8 等直接連結。"
@@ -84,7 +86,7 @@ OWNER_LINK_HINT = (
 
 
 def render_hero(ctx: AppContext) -> None:
-    st.markdown("<div class='hero-title'>YouTube影片下載平台</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='hero-title'>{APP_NAME}</div>", unsafe_allow_html=True)
     st.markdown(
         "<div class='hero-subtitle'>貼上影片、播放清單或頻道連結，一站式下載影片、音訊與字幕</div>",
         unsafe_allow_html=True,

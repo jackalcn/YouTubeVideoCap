@@ -1,4 +1,4 @@
-# YouTube影片下載平台
+# 萬影歸宗
 
 貼上 YouTube 影片、Shorts、播放清單或頻道連結，選擇畫質後下載影片、音訊與字幕。在自己的電腦上執行時，也能下載 Vimeo、Bilibili、Facebook、Instagram、X、TikTok 等其他網站的影片，以及直接的影片網址（見「[其他網站的影片](#其他網站的影片)」）。以 [Streamlit](https://streamlit.io) 和 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 建置。
 

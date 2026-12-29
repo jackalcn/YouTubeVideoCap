@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import IO, Any, Generator, Optional, cast
 
 from videocap.config import (
+    APP_NAME,
     AUTO_RETRY_DELAYS_SECONDS,
     AUTO_RETRY_LIMIT,
     CLOUD_ABANDON_AFTER_SECONDS,
@@ -764,7 +765,7 @@ class AppServices:
     def send_test_notification(self, limits: AccessLimits) -> list[str]:
         """Sends at once, so the page can say which target failed. Returns the problems."""
         require_owner(limits)
-        return send_all(self.notify_targets(), "測試通知", "YouTube影片下載平台的通知設定成功。", self._owner_proxy())
+        return send_all(self.notify_targets(), "測試通知", f"{APP_NAME}的通知設定成功。", self._owner_proxy())
 
     def _owner_proxy(self) -> str:
         # The network the owner set for YouTube is often the only way out of a company or school network.

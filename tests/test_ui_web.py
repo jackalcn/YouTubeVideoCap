@@ -26,7 +26,7 @@ from test_ui_download import (  # noqa: F401
     texts,
     wait_until,
 )
-from videocap.config import LOCAL_RUN_GUIDE_URL
+from videocap.config import APP_NAME, LOCAL_RUN_GUIDE_URL
 from videocap.jobs import ACTIVE_STATES, DONE
 from videocap.options import OTHER_SITES_OWNER_ONLY_MESSAGE
 from videocap.services import SUBSCRIPTION_YOUTUBE_ONLY_MESSAGE
@@ -81,6 +81,18 @@ def test_the_owner_is_told_that_other_sites_links_need_their_scheme() -> None:
     app = paste(run_page("download"), "https://www.youtube.com/")
     assert "不是可下載的 YouTube 影片、播放清單或頻道連結" in texts(app.warning)
     assert "其他網站的連結請以 http:// 或 https:// 開頭" in texts(app.warning)
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_the_home_page_bears_the_apps_name_and_a_visitor_is_told_of_youtube(monkeypatch: pytest.MonkeyPatch, public: bool) -> None:
+    if public:
+        public_mode(monkeypatch)
+    app = run_page("download")
+    hero = " ".join(str(item.value) for item in app.markdown if "hero-" in str(item.value))
+    assert f"<div class='hero-title'>{APP_NAME}</div>" in hero
+    # The title names no site, so a visitor is told below the link box what this host downloads from.
+    assert "YouTube" not in hero
+    assert ("這個主機只能下載 YouTube" in texts(app.caption)) == public
 
 
 def test_the_rights_reminder_names_every_sites_terms() -> None:
