@@ -52,7 +52,6 @@ from videocap.config import (
 )
 from videocap.errors import (
     FRAGMENTS_FAILED_MARKER,
-    JS_RUNTIME_HINT,
     LOGIN_KINDS,
     LOGIN_MISSING,
     LOGIN_NO_LONGER_VALID,
@@ -71,6 +70,7 @@ from videocap.errors import (
     humanize_human_check,
     humanize_ytdlp_error,
     is_network_loss,
+    js_runtime_hint,
     warns_of_missing_js_runtime,
     with_site,
 )
@@ -1995,7 +1995,7 @@ def download_once(
     if any(WHOLE_VIDEO_CUT_MARKER in warning for warning in logger.warnings):
         notes.append(WHOLE_VIDEO_CUT_NOTE)
     if warns_of_missing_js_runtime(logger.warnings):
-        notes.extend(explain_js_runtime(errors, humanized, lower_quality))
+        notes.extend(explain_js_runtime(errors, humanized, lower_quality, js_runtime_hint(logger.warnings)))
     failed_ids = list(dict.fromkeys(video_id for _, video_id in failures if video_id))
     outcome: DownloadOutcome = {
         "items": items,
@@ -2071,12 +2071,13 @@ def format_release_time(timestamp: float) -> str:
     return time.strftime("%H:%M" if moment[:3] == time.localtime()[:3] else "%m/%d %H:%M", moment)
 
 
-def explain_js_runtime(raw_errors: list[str], errors: list[str], lower_quality: list[str]) -> list[str]:
-    """Puts the JavaScript runtime hint on the failure a missing runtime caused. Without such a failure, the hint for
-    videos that came out below the chosen quality is returned as a note, because those downloads still succeeded."""
-    explain_missing_js_runtime(raw_errors, errors, [])
-    if lower_quality and not any(JS_RUNTIME_HINT in message for message in errors):
-        return [f"{'；'.join(lower_quality)}。{JS_RUNTIME_HINT}"]
+def explain_js_runtime(raw_errors: list[str], errors: list[str], lower_quality: list[str], hint: str) -> list[str]:
+    """Puts `hint`, of a missing JavaScript runtime or of a challenge that was not solved, on the failure that caused.
+    Without such a failure, the hint for videos that came out below the chosen quality is returned as a note, because
+    those downloads still succeeded."""
+    explain_missing_js_runtime(raw_errors, errors, [], hint)
+    if lower_quality and not any(hint in message for message in errors):
+        return [f"{'；'.join(lower_quality)}。{hint}"]
     return []
 
 

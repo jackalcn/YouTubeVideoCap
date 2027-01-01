@@ -308,6 +308,19 @@ def test_no_formats_after_a_js_runtime_warning_explains_the_runtime(offline_ydl:
     offline_ydl.answer = without_runtime
     report = inspector.inspect_link("https://youtu.be/abcdefghijk", link_options())
     assert "JavaScript" in report["error"] and "安裝 Deno" in report["error"]
+
+    # With a runtime, what yt-dlp could not work out is its own to mend, by an update.
+    def unsolved(ydl: OfflineYDL) -> Any:
+        ydl.report_warning(
+            "[youtube] abcdefghijk: n challenge solving failed: Some formats may be missing. "
+            "Ensure you have a supported JavaScript runtime and challenge solver script distribution installed."
+        )
+        ydl.report_warning("No video formats found!")
+        return {"id": "abcdefghijk", "title": "Song", "formats": []}
+
+    offline_ydl.answer = unsolved
+    report = inspector.inspect_link("https://youtu.be/abcdefghijk", link_options())
+    assert "yt-dlp 太舊" in report["error"] and "檢查新版本" in report["error"] and "這台電腦目前沒有可用的" not in report["error"]
     # A video refused for its own reason keeps only that reason.
     offline_ydl.answer = unplayable
     assert "JavaScript" not in inspector.inspect_link("https://youtu.be/abcdefghijk", link_options())["error"]

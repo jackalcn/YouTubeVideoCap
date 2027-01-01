@@ -12,8 +12,19 @@ JS_RUNTIME_HINT = (
     "YouTube 需要 JavaScript 執行環境（Deno）才能提供完整的畫質，這台電腦目前沒有可用的。"
     "在自己的電腦上執行時，請到「系統」頁按「安裝 Deno」。"
 )
-# yt-dlp only warns about these, and the failure they cause comes later in other words.
-JS_RUNTIME_MARKERS = ("no supported javascript runtime", "js runtime", "n challenge solving failed", "signature solving failed")
+# For a run that yt-dlp did not say lacked a runtime, and that still could not work out what YouTube's player asks
+# for. YouTube changes that often, and a yt-dlp from before a change cannot follow it: on a machine that has Deno, the
+# button the hint above names is not even shown. The page that updates yt-dlp says so when Deno is missing after all.
+CHALLENGE_UNSOLVED_HINT = (
+    "yt-dlp 算不出 YouTube 播放器要求的參數，所以拿不到完整的畫質。最常見的原因是 yt-dlp 太舊（YouTube 常改版）："
+    "在自己的電腦上執行時，請到「系統」頁的「yt-dlp 更新」按「檢查新版本」更新，再重新啟動 App。"
+    "那一頁如果顯示「未偵測到 Deno」，請先按「安裝 Deno」。"
+)
+# yt-dlp only warns about these, and the failure they cause comes later in other words. The first are its words for
+# having found no JavaScript runtime; the others say that a challenge was not solved, with a runtime or without.
+NO_JS_RUNTIME_MARKERS = ("no supported javascript runtime", "js runtime")
+CHALLENGE_UNSOLVED_MARKERS = ("n challenge solving failed", "signature solving failed")
+JS_RUNTIME_MARKERS = (*NO_JS_RUNTIME_MARKERS, *CHALLENGE_UNSOLVED_MARKERS)
 # What a missing JavaScript runtime leads to: YouTube then offers few formats, or only ones that refuse to download.
 MISSING_FORMAT_MARKERS = ("requested format is not available", "no video formats found", "http error 403")
 BOT_CHECK_HINT = (
@@ -338,7 +349,9 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
         "YouTube 沒有提供這部影片任何可下載的格式，常見原因是 yt-dlp 版本太舊，或 YouTube 暫時限制了這台機器。請稍後再試。",
         "{site}沒有提供這部影片任何可下載的格式。可能需要登入（左側「會員登入」），或這部影片無法下載。",
     ),
-    Hint("js_runtime", JS_RUNTIME_MARKERS, JS_RUNTIME_HINT, youtube_only=True),
+    # The runtime that is missing first: yt-dlp then fails at the challenge as well.
+    Hint("js_runtime", NO_JS_RUNTIME_MARKERS, JS_RUNTIME_HINT, youtube_only=True),
+    Hint("challenge_unsolved", CHALLENGE_UNSOLVED_MARKERS, CHALLENGE_UNSOLVED_HINT, youtube_only=True),
     Hint(
         "cookies_locked",
         ("could not copy",),
@@ -683,17 +696,26 @@ def warns_of_missing_js_runtime(warnings: Iterable[str]) -> bool:
     return any(marker in warning.lower() for warning in warnings for marker in JS_RUNTIME_MARKERS)
 
 
-def explain_missing_js_runtime(raw_errors: list[str], errors: list[str], lower_quality: list[str]) -> None:
-    """Adds the JavaScript runtime hint to the humanized errors, after yt-dlp warned that it had none.
+def js_runtime_hint(warnings: Iterable[str]) -> str:
+    """What to say of the formats that a run's warnings tell are missing: that there is no JavaScript runtime, when
+    yt-dlp said it found none, and otherwise that it could not work out what YouTube's player asks for, which a newer
+    yt-dlp most often can."""
+    found_none = any(marker in warning.lower() for warning in warnings for marker in NO_JS_RUNTIME_MARKERS)
+    return JS_RUNTIME_HINT if found_none else CHALLENGE_UNSOLVED_HINT
 
-    It goes on the first error a missing runtime causes; a private or removed video fails for its own reason. Without
-    such an error, videos that came out below the chosen quality get a message of their own."""
+
+def explain_missing_js_runtime(raw_errors: list[str], errors: list[str], lower_quality: list[str], hint: str = JS_RUNTIME_HINT) -> None:
+    """Adds `hint`, which js_runtime_hint chose, to the humanized errors, after yt-dlp warned that it had no JavaScript
+    runtime or could not solve a challenge.
+
+    It goes on the first error that causes; a private or removed video fails for its own reason. Without such an
+    error, videos that came out below the chosen quality get a message of their own."""
     caused = [index for index, message in enumerate(raw_errors) if any(marker in message.lower() for marker in MISSING_FORMAT_MARKERS)]
     if caused:
-        if JS_RUNTIME_HINT not in errors[caused[0]]:
-            errors[caused[0]] = f"{errors[caused[0]]}\n\n{JS_RUNTIME_HINT}"
+        if hint not in errors[caused[0]]:
+            errors[caused[0]] = f"{errors[caused[0]]}\n\n{hint}"
     elif lower_quality:
-        errors.append(f"{'；'.join(lower_quality)}。{JS_RUNTIME_HINT}")
+        errors.append(f"{'；'.join(lower_quality)}。{hint}")
 
 
 def extract_failed_video_id(message: str) -> Optional[str]:

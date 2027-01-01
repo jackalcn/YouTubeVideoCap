@@ -689,12 +689,20 @@ NO_JS_RUNTIME_WARNING = (
     "[youtube] No supported JavaScript runtime could be found. Only deno is enabled by default; "
     "YouTube extraction without a JS runtime has been deprecated, and some formats may be missing."
 )
-N_CHALLENGE_WARNING = "[youtube] abc123def45: n challenge solving failed: Some formats may be missing."
+# In full, as yt-dlp words it: it names a runtime too, and says this of a run that had one.
+N_CHALLENGE_WARNING = (
+    "[youtube] abc123def45: n challenge solving failed: Some formats may be missing. "
+    "Ensure you have a supported JavaScript runtime and challenge solver script distribution installed. "
+    "Review any warnings presented before this message. For more details, refer to  https://github.com/yt-dlp/yt-dlp/wiki/EJS"
+)
+SIGNATURE_WARNING = N_CHALLENGE_WARNING.replace("n challenge solving failed", "Signature solving failed")
+NO_RUNTIME_SAID, UNSOLVED_SAID = "這台電腦目前沒有可用的", "yt-dlp 太舊"
 
 
-def run_with_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warning: str, error: str = "", height: int = 0, **options: Any) -> Any:
+def run_with_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warning: str | list[str], error: str = "", height: int = 0, **options: Any) -> Any:
     def script(ydl: FakeYDL) -> Any:
-        ydl.opts["logger"].warning(warning)
+        for text in [warning] if isinstance(warning, str) else warning:
+            ydl.opts["logger"].warning(text)
         if error:
             ydl.opts["logger"].error(error)
             return None
@@ -706,24 +714,38 @@ def run_with_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warning: s
     return run_download("u", make_options(tmp_path, **options), Progress())
 
 
-@pytest.mark.parametrize("warning", [NO_JS_RUNTIME_WARNING, N_CHALLENGE_WARNING])
-def test_a_missing_js_runtime_explains_a_failed_download(fake_ydl: type[FakeYDL], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warning: str) -> None:
-    outcome = run_with_warning(monkeypatch, tmp_path, warning, error="ERROR: [youtube] abc123def45: Requested format is not available")
+@pytest.mark.parametrize(
+    ("warnings", "said", "unsaid"),
+    [
+        pytest.param([NO_JS_RUNTIME_WARNING], NO_RUNTIME_SAID, UNSOLVED_SAID, id="no runtime"),
+        # What the owner of a machine with Deno was told to install, on a page that has no such button for them.
+        pytest.param([N_CHALLENGE_WARNING], UNSOLVED_SAID, NO_RUNTIME_SAID, id="an n challenge that a runtime did not solve"),
+        pytest.param([SIGNATURE_WARNING], UNSOLVED_SAID, NO_RUNTIME_SAID, id="a signature that a runtime did not solve"),
+        pytest.param([NO_JS_RUNTIME_WARNING, N_CHALLENGE_WARNING], NO_RUNTIME_SAID, UNSOLVED_SAID, id="no runtime, and so no challenge solved"),
+    ],
+)
+def test_formats_that_are_missing_are_explained_by_what_yt_dlp_warned_of(
+    fake_ydl: type[FakeYDL], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings: list[str], said: str, unsaid: str
+) -> None:
+    outcome = run_with_warning(monkeypatch, tmp_path, warnings, error="ERROR: [youtube] abc123def45: Requested format is not available")
     assert outcome["notes"] == []
     assert len(outcome["errors"]) == 1
     assert "找不到符合條件" in outcome["errors"][0]
-    assert "JavaScript" in outcome["errors"][0] and "安裝 Deno" in outcome["errors"][0]
-    assert "pip" not in outcome["errors"][0]
+    assert said in outcome["errors"][0] and unsaid not in outcome["errors"][0]
+    # Either way it is mended on the 系統 page, by a button and no command line.
+    assert "「系統」頁" in outcome["errors"][0] and "pip" not in outcome["errors"][0]
+    assert ("安裝 Deno" in outcome["errors"][0]) and (("檢查新版本" in outcome["errors"][0]) == (said == UNSOLVED_SAID))
     assert outcome["failed_ids"] == ["abc123def45"]
 
 
-def test_a_missing_js_runtime_explains_a_lower_quality(fake_ydl: type[FakeYDL], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    outcome = run_with_warning(monkeypatch, tmp_path, N_CHALLENGE_WARNING, height=360, max_height=1080)
+@pytest.mark.parametrize(("warning", "said"), [(NO_JS_RUNTIME_WARNING, NO_RUNTIME_SAID), (N_CHALLENGE_WARNING, UNSOLVED_SAID)])
+def test_a_lower_quality_is_explained_by_what_yt_dlp_warned_of(fake_ydl: type[FakeYDL], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warning: str, said: str) -> None:
+    outcome = run_with_warning(monkeypatch, tmp_path, warning, height=360, max_height=1080)
     assert len(outcome["items"]) == 1
     # The download succeeded, so the hint is a note rather than a failure.
     assert outcome["errors"] == []
     assert len(outcome["notes"]) == 1
-    assert "360p" in outcome["notes"][0] and "JavaScript" in outcome["notes"][0]
+    assert "360p" in outcome["notes"][0] and said in outcome["notes"][0]
 
 
 @pytest.mark.parametrize(("warning", "height"), [(N_CHALLENGE_WARNING, 1080), ("Some other warning", 360)])

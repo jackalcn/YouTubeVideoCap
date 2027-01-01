@@ -86,7 +86,7 @@ YouTube 常改版。如果下載開始失敗，先到「系統」頁按「檢查
 .venv\Scripts\python.exe -m pip install -U "yt-dlp[default,deno]"
 ```
 
-yt-dlp 需要 [Deno](https://deno.com) 才能取得完整的畫質選項，上面的指令會一併安裝。App 偵測不到 Deno 時，會在左側提示，到「系統」頁按「安裝 Deno」即可。
+yt-dlp 需要 [Deno](https://deno.com) 才能取得完整的畫質選項，上面的指令會一併安裝。App 偵測不到 Deno 時，會在左側提示，到「系統」頁按「安裝 Deno」即可。有 Deno 卻仍然拿不到完整的畫質時（訊息是「yt-dlp 算不出 YouTube 播放器要求的參數」），多半是 yt-dlp 太舊，更新後重新啟動 App 就好。
 
 已經安裝[模擬瀏覽器](#模擬瀏覽器選用)時，「更新 yt-dlp」會一併確認 curl-cffi 的版本和新的 yt-dlp 相容，不相容就換成相容的版本，不會把它移除。手動更新時，請把指令裡的 `yt-dlp[default,deno]` 改成 `yt-dlp[default,deno,curl-cffi]`。
 

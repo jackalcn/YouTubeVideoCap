@@ -123,10 +123,17 @@ def test_an_overlong_missing_path_is_called_too_long(template: str) -> None:
     assert humanize_ytdlp_error(template.format(path=path)).startswith("檔名或路徑太長")
 
 
-def test_the_js_runtime_hint_needs_no_command_line() -> None:
-    hint = humanize_ytdlp_error("[youtube] abc123def45: n challenge solving failed: Some formats may be missing.")
-    assert "pip" not in hint
-    assert "「系統」頁" in hint and "安裝 Deno" in hint
+def test_the_js_runtime_hints_need_no_command_line() -> None:
+    missing = humanize_ytdlp_error("[youtube] No supported JavaScript runtime could be found. Only deno is enabled by default")
+    assert "pip" not in missing
+    assert "「系統」頁" in missing and "安裝 Deno" in missing and "這台電腦目前沒有可用的" in missing
+    # A challenge that was not solved is not said to be for want of a runtime: yt-dlp says this of a run that had one.
+    unsolved = humanize_ytdlp_error(
+        "[youtube] abc123def45: n challenge solving failed: Some formats may be missing. "
+        "Ensure you have a supported JavaScript runtime and challenge solver script distribution installed."
+    )
+    assert "pip" not in unsolved
+    assert "「系統」頁" in unsolved and "檢查新版本" in unsolved and "yt-dlp 太舊" in unsolved and "這台電腦目前沒有可用的" not in unsolved
 
 
 def test_a_short_missing_path_is_not_called_too_long() -> None:
