@@ -39,7 +39,8 @@ from videocap.errors import (
 from videocap.options import AccessLimits, DownloadOptions, options_from_spec
 from videocap.page_streams import holds_no_video
 from videocap.settings import DownloadSettings, JobSpec
-from videocap.sites import LOGIN_COOKIES, link_kind, site_label, site_login, site_of_host, site_of_url, strip_tracking
+from videocap.sites import LOGIN_COOKIES, has_own_extractor, link_kind, site_label, site_login, site_of_host, site_of_url, strip_tracking
+from videocap.ui.find import may_need_a_browser
 from videocap.urls import describe_url_counts, parse_links
 
 
@@ -119,6 +120,23 @@ def test_a_link_of_these_sites_is_the_sites_own_and_no_ordinary_page(link: str, 
 def test_a_host_that_only_looks_like_one_of_them_is_an_ordinary_page(link: str) -> None:
     assert link_kind(link) == "page"
     assert site_of_url(link).endswith("（一般網頁）")
+
+
+def test_inside_another_page_only_what_yt_dlp_reads_is_a_video_of_these_sites() -> None:
+    """A link that someone pastes is the site's by its host. What a page embeds is another matter: its like button and
+    its "find us" box are the site's too, and hold no video."""
+    plugin_video = "https://www.facebook.com/plugins/video.php?href=https%3A%2F%2Fwww.facebook.com%2Fsomeone%2Fvideos%2F1234567890123456%2F"
+    for address in (REEL, FB_VIDEO, plugin_video, IG_POST, f"{IG_POST}embed/", "https://www.youtube.com/embed/jNQXAC9IVRw"):
+        assert has_own_extractor(address), address
+    boxes = (
+        "https://www.facebook.com/plugins/page.php?href=https%3A%2F%2Fwww.facebook.com%2Fsomepage&tabs=timeline",
+        "https://www.facebook.com/plugins/like.php?href=https%3A%2F%2Fsite.example%2Fwatch%2F1",
+        FB_SHARE,
+        IG_SHARE,
+    )
+    for address in boxes:
+        assert link_kind(address) == "known" and not has_own_extractor(address), address
+    assert not has_own_extractor("https://site.example/player.html") and not has_own_extractor("https://site.example/clip.mp4")
 
 
 def test_what_read_the_link_names_the_site_unless_it_reads_any_page() -> None:
@@ -457,6 +475,17 @@ def test_a_page_of_these_sites_is_not_searched_for_a_player(offline_ydl: type[Of
     offline_ydl.answer = yt_dlp.utils.DownloadError(unsupported)
     report = inspector.inspect_link(FB_PHOTO, owner_options(FB_PHOTO, tmp_path))
     assert report["error"].startswith("Facebook 的這種連結無法下載")
+
+
+def test_no_browser_is_offered_to_look_for_the_video_of_these_sites_pages() -> None:
+    # The two buttons under a failure are for an ordinary page, whose player only a browser brings up. These sites'
+    # failures say what is wrong in words of their own, and a browser with no login of theirs would know no better.
+    ordinary = "https://example.com/watch/page.html"
+    assert may_need_a_browser(ordinary, humanize_ytdlp_error(f"ERROR: Unsupported URL: {ordinary}", ordinary))
+    refused = "ERROR: [facebook] 1234567890123456: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)"
+    for link in (FB_PHOTO, FB_SHARE, FB_VIDEO, IG_SHARE, IG_POST):
+        for message in (f"ERROR: Unsupported URL: {link}", refused, FOLLOWERS_ONLY):
+            assert not may_need_a_browser(link, humanize_ytdlp_error(message, link)), (link, message)
 
 
 # The download says the same

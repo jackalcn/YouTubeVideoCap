@@ -76,6 +76,11 @@ ANONYMOUS_LIMIT = "anonymous_limit"
 HOST_SITE_LINK = r"(?:unsupported url: |found for url )https?://(?:[\w-]+\.)?"
 LOGIN_PAGE_RE = re.compile(HOST_SITE_LINK + r"(?:facebook\.com/(?:login|checkpoint)|instagram\.com/accounts/login)")
 HOST_SITE_PAGE_RE = re.compile(HOST_SITE_LINK + "(?:" + "|".join(re.escape(domain) for domain, _ in HOST_SITES) + ")/")
+# Such a link that led to a page which is no video's: a photo, a profile, or the box of a site that another page embeds.
+UNSUPPORTED_PAGE = "unsupported_page"
+# The kinds that say no more of a link than that yt-dlp made nothing of it. Neither is a word against the link, as a
+# refusal is, when it was only one of the things a page's search tried.
+NOTHING_READ = (UNREADABLE_LINK, UNSUPPORTED_PAGE)
 # How yt-dlp's warning goes on, after the site's name, when the cookies it was given hold a login the site no longer
 # takes: "The provided Instagram account cookies are no longer valid". It then reads the link as someone who is not
 # logged in.
@@ -364,7 +369,7 @@ YTDLP_ERROR_HINTS: tuple[Hint, ...] = (
     # page, told in the words of the login above, and a page of the site that is no video's.
     Hint(LOGIN, (LOGIN_PAGE_RE,), None, "{site}需要登入才能下載這部影片，" + OTHER_SITE_LOGIN + "。"),
     Hint(
-        "unsupported_page",
+        UNSUPPORTED_PAGE,
         (HOST_SITE_PAGE_RE,),
         None,
         "{site}的這種連結無法下載：yt-dlp 只認得單一影片、Reels 和貼文的連結，照片、帳號首頁或粉絲專頁這類頁面不行。"

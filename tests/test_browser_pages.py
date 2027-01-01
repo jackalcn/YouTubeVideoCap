@@ -184,6 +184,19 @@ def test_a_banner_whose_video_has_no_known_length_is_no_lead() -> None:
     assert [lead.address for lead in leads(pages(told(PAGE, video(FILE, 90)), banner, boxless))] == [FILE]
 
 
+def test_what_a_page_embeds_of_a_known_site_is_a_lead_only_where_yt_dlp_reads_that_very_address() -> None:
+    """Every link of Facebook's is told for Facebook's (videocap.sites.HOST_SITES), its "find us" box and its like
+    button in a page too. Neither is a video: the one it embeds with its video plugin is."""
+    box = embedded("https://www.facebook.com/plugins/page.php?href=https%3A%2F%2Fwww.facebook.com%2Fsomepage&tabs=timeline&width=340&height=500", size=(340, 500))
+    like = embedded("https://www.facebook.com/plugins/like.php?href=https%3A%2F%2Fsite.example%2Fwatch%2F1&width=450&layout=standard", size=(450, 35))
+    assert leads(pages(told(PAGE), box, like)) == []
+    clip = "https://www.facebook.com/plugins/video.php?href=https%3A%2F%2Fwww.facebook.com%2Fsomeone%2Fvideos%2F1234567890123456%2F"
+    assert leads(pages(told(PAGE), box, like, embedded(clip, size=(560, 314)))) == [Lead(clip, AROUND, True)]
+    # YouTube's own, as before.
+    tube = "https://www.youtube.com/embed/jNQXAC9IVRw"
+    assert leads(pages(told(PAGE), embedded(tube))) == [Lead(tube, AROUND, True)]
+
+
 VIMEO = "https://player.vimeo.com/video/76979871"
 
 

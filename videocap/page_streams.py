@@ -44,7 +44,7 @@ from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.utils import extract_attributes
 
 from videocap import impersonation
-from videocap.errors import HUMAN_CHECK, UNREADABLE_LINK, add_overridden_referer_advice, failure_kind, humanize_human_check
+from videocap.errors import HUMAN_CHECK, NOTHING_READ, UNREADABLE_LINK, add_overridden_referer_advice, failure_kind, humanize_human_check
 from videocap.sites import host_of, is_private_address, is_private_host, is_youtube_url, link_kind, merge_http_headers, referer_in
 from videocap.verification import BrowserRequest
 
@@ -788,7 +788,7 @@ class StreamSearch:
                 chosen = replace(chosen, error=f"{chosen.error}\n\n{CHECK_IS_ELSEWHERE.format(host=host)}")
         else:
             streams = [tried for tried in self.tried if tried.stream.kind == STREAM]
-            refused = [tried for tried in self.tried if tried.stream.kind != STREAM and failure_kind(tried.error) != UNREADABLE_LINK]
+            refused = [tried for tried in self.tried if tried.stream.kind != STREAM and failure_kind(tried.error) not in NOTHING_READ]
             about = next(iter([*streams, *refused]), None)
             if about:
                 chosen = Failure(f"{about.stream.found_but_failed()}{about.error}", about.verify_url, about)

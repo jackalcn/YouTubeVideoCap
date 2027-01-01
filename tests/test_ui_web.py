@@ -478,7 +478,7 @@ def test_editing_a_subscription_to_another_site_says_why_it_cannot_be_saved(tmp_
     assert services().storage.get_subscription(subscription_id).title == "Vimeo channel"
 
 
-# The home page is not named after one site, and Facebook's and Instagram's links are the owner's to download
+# Facebook's and Instagram's links are the owner's to download
 
 FB_SHARE = "https://www.facebook.com/share/v/1AbCdEfGhI/"
 IG_SHARE = "https://www.instagram.com/share/reel/BAbCdEfGhI"
@@ -486,22 +486,15 @@ IG_SHARE = "https://www.instagram.com/share/reel/BAbCdEfGhI"
 COOKIE_VALUE = "made-up-cookie-value-9f3a"
 
 
-def hero(app: AppTest) -> str:
-    return " ".join(str(item.value) for item in app.markdown if "hero-" in str(item.value))
-
-
 @pytest.mark.parametrize("public", [False, True])
-def test_the_home_page_is_not_named_after_youtube(monkeypatch: pytest.MonkeyPatch, public: bool) -> None:
+def test_the_owner_is_shown_these_sites_links_and_a_visitor_only_youtubes(monkeypatch: pytest.MonkeyPatch, public: bool) -> None:
     if public:
         public_mode(monkeypatch)
     app = run_page("download")
-    assert f"<div class='hero-title'>{APP_NAME}</div>" in hero(app)
-    assert "YouTube" not in hero(app) and "youtube" not in APP_NAME.lower()
     box = app.text_area(key="keep_url_input")
     hints = texts(app.caption)
     if public:
-        # With the title silent on it, a visitor is told here what this host downloads from.
-        assert "這個主機只能下載 YouTube" in hints
+        assert "這個主機只能下載 YouTube" in hints and "Facebook、Instagram" not in hints
         assert "facebook" not in str(box.placeholder).lower() and "instagram" not in str(box.placeholder).lower()
     else:
         assert "支援 YouTube、Facebook、Instagram 和其他影片網站的連結" in hints

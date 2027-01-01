@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 from urllib.parse import urldefrag, urlsplit
 
-from videocap.sites import host_of, link_kind
+from videocap.sites import has_own_extractor, host_of, link_kind
 from videocap.tooling import format_duration
 from videocap.verification import (
     PROFILE_DIR_PREFIX,
@@ -539,7 +539,7 @@ def leads(documents: Iterable[Document]) -> list[Lead]:
         for video in players:
             if is_web_address(video.source) and video.source not in streams:
                 offer(video.source, document, video, rank_of(video), FILE)
-        known = document.width >= PLAYER_WIDTH / 2 and link_kind(document.address) in ("known", "youtube")
+        known = document.width >= PLAYER_WIDTH / 2 and has_own_extractor(document.address)
         if document.embedded and (known or streams or players):
             offer(document.address, document, main, rank, KNOWN_PAGE if known else PAGE)
     found: dict[str, Lead] = {}

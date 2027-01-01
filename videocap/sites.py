@@ -268,6 +268,14 @@ def link_kind(url: str) -> str:
     return "known" if extractor or site_of_host(host) else "page"
 
 
+def has_own_extractor(url: str) -> bool:
+    """Whether yt-dlp has an extractor written for this very link, YouTube's included. For what a page embeds, which a
+    site's name alone says too little of: the like button and the "find us" box in a page are Facebook's as well, and
+    link_kind calls them known, but neither is a video."""
+    kind = link_kind(url)
+    return kind == "youtube" or (kind == "known" and bool(extractor_for(url)))
+
+
 def site_label(extractor: str, url: str = "") -> str:
     """The site's name for the person, from the yt-dlp extractor that handled the link."""
     key = extractor.lower()

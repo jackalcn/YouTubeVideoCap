@@ -30,7 +30,16 @@ from videocap.downloader import (
     run_download,
     tell_of_human_check,
 )
-from videocap.errors import HUMAN_CHECK, REFERER_OVER_THE_PLAYERS, UNREADABLE_LINK, failure_kind, humanize_human_check, referer_advice
+from videocap.errors import (
+    HUMAN_CHECK,
+    REFERER_OVER_THE_PLAYERS,
+    UNREADABLE_LINK,
+    UNSUPPORTED_PAGE,
+    failure_kind,
+    humanize_human_check,
+    humanize_ytdlp_error,
+    referer_advice,
+)
 from videocap.inspector import inspect_link
 from videocap.options import AccessLimits, DownloadOptions, LoginSource, build_base_options, options_for_candidate, options_from_spec
 from videocap.page_streams import (
@@ -689,6 +698,24 @@ def test_a_search_whose_every_candidate_held_nothing_leaves_the_pages_own_words_
     # A page that was read and gave nothing to try is told what its own run said, and what that comes to.
     search, _ = searching(monkeypatch, {PAGE: "<p>nothing</p>"})
     assert all_failing(search) == [] and search.failure(NO_VIDEO) == Failure(f"{NO_VIDEO}\n\n{NOTHING_TO_TRY}")
+
+
+def test_a_known_sites_box_in_a_page_that_held_nothing_is_not_told_as_an_embedded_page_that_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A page's "find us on Facebook" box is an <iframe> of Facebook's, which yt-dlp makes nothing of. That is told of
+    # a link to Facebook in words of its own (videocap.errors.UNSUPPORTED_PAGE), and of this box it says no more than
+    # it does of any embedded page with no video: the page's own words stand.
+    box = "https://www.facebook.com/plugins/page.php?href=https%3A%2F%2Fwww.facebook.com%2Fsomepage&tabs=timeline"
+    nothing = humanize_ytdlp_error(f"ERROR: Unsupported URL: {box}", box)
+    assert failure_kind(nothing) == UNSUPPORTED_PAGE
+    search, _ = searching(monkeypatch, {PAGE: iframes(f'src="{box}" width="340" height="500"')})
+    assert [candidate.address for candidate in all_failing(search, nothing)] == [box]
+    failure = search.failure(NO_VIDEO)
+    assert failure.error == f"{NO_VIDEO}\n\n{TRIED_ALL.format(tried='內嵌網頁 www.facebook.com')}" and failure.tried is None
+    assert failure_kind(failure.error) == UNREADABLE_LINK
+    # An embedded page that did refuse is still what the search is told as.
+    search, _ = searching(monkeypatch, {PAGE: iframes(f'src="{box}" width="340" height="500"')})
+    all_failing(search, REFUSED)
+    assert search.failure(NO_VIDEO).error == f"{FRAME_FOUND_BUT_FAILED.format(frame='www.facebook.com')}{REFUSED}"
 
 
 def test_a_page_whose_player_is_built_by_a_script_is_told_to_give_nothing_away_and_what_the_owner_can_do(monkeypatch: pytest.MonkeyPatch) -> None:
