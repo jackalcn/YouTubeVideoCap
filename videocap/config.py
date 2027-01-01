@@ -8,10 +8,10 @@ from typing import Optional
 
 # After 萬劍歸宗, a swordsman's ultimate move in a wuxia comic: every video, whatever its site, comes home to one place.
 APP_NAME = "萬影歸宗"
-APP_VERSION = "v2026.12.31.1"
-APP_UPDATED_AT = "2026-12-31"
+APP_VERSION = "v2027.01.02.1"
+APP_UPDATED_AT = "2027-01-02"
 DEPLOY_VERIFY_MIN_COMMIT = "7f71b98"
-DEPLOY_MARKER = "build-2026-12-31-01-youtube"
+DEPLOY_MARKER = "build-2027-01-02-01-youtube"
 LOCAL_RUN_GUIDE_URL = "https://github.com/jackalcn/YouTubeVideoCap#在本機執行"
 
 YOUTUBE_HOSTS = frozenset(
